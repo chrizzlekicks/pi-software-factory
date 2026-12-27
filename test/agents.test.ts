@@ -104,13 +104,13 @@ function fixture(plannerTools?: {
       resolveCurrentSubagentCapabilityCeiling: () => ({}),
     },
     preflight: {
-      resolveSubagentLaunchContract: async () =>
+      resolveSubagentLaunchContract: async (input: { skill?: string }) =>
         valid
           ? {
               ok: true,
               contract: {
                 model: "p/m",
-                skills: { resolved: [] },
+                skills: { resolved: input.skill ? [{ name: input.skill }] : [] },
                 tools: plannerTools ?? { effectiveAllowlist: ["read"] },
               },
             }
@@ -213,7 +213,7 @@ test("preflight accepts recognized thinking suffix and passes the delegation sch
       ok: true,
       contract: {
         model: "p/m:high",
-        skills: { resolved: [] },
+        skills: { resolved: [{ name: "factory-adversarial" }] },
         tools: { effectiveAllowlist: ["read"] },
       },
     };
@@ -248,7 +248,11 @@ test("read-only preflight permits structured output but rejects unexpected tools
   let tools = ["read", "grep", "find", "ls", "structured_output"];
   f.agents.api.preflight.resolveSubagentLaunchContract = async () => ({
     ok: true,
-    contract: { model: "p/m", skills: { resolved: [] }, tools: { effectiveAllowlist: tools } },
+    contract: {
+      model: "p/m",
+      skills: { resolved: [{ name: "factory-adversarial" }] },
+      tools: { effectiveAllowlist: tools },
+    },
   });
   f.events.on("request", () =>
     queueMicrotask(() =>
@@ -277,7 +281,7 @@ test("an abort during launch preflight prevents delegation", async () => {
       ok: true,
       contract: {
         model: "p/m:low",
-        skills: { resolved: [] },
+        skills: { resolved: [{ name: "factory-adversarial" }] },
         tools: { effectiveAllowlist: ["read"] },
       },
     };
@@ -366,6 +370,7 @@ test("installed pi-subagents resolves architect, scout and researcher contracts 
     writeFileSync(
       join(cwd, ".pi/settings.json"),
       JSON.stringify({
+        packages: [process.cwd()],
         subagents: {
           agentOverrides: {
             researcher: {
@@ -457,10 +462,54 @@ test("installed pi-subagents resolves architect, scout and researcher contracts 
     ]) {
       assert.ok(researcher.contract.tools.effectiveAllowlist.includes(name), name);
     }
+    for (const [agent, skill] of [
+      ["architect", "factory-planning"],
+      ["oracle", "factory-challenge"],
+      ["reviewer", "factory-adversarial"],
+      ["reviewer", "factory-triage"],
+    ]) {
+      const resolved = await api.preflight.resolveSubagentLaunchContract({
+        ...input,
+        agent,
+        skill,
+        capabilityCeiling: undefined,
+      });
+      assert.equal(resolved.ok, true, resolved.message);
+      assert.ok(
+        resolved.contract.skills.resolved.some((s: { name: string }) => s.name === skill),
+        skill,
+      );
+    }
     const worker = await api.preflight.resolveSubagentLaunchContract({ ...input, agent: "worker" });
     assert.equal(worker.ok, false);
     assert.equal(worker.code, "restricted_agent");
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test("factory roles assign only their native review methods", () => {
+  assert.equal(roles.planner.skill, "factory-planning");
+  assert.equal(roles.challenger.skill, "factory-challenge");
+  assert.equal(roles.quality.skill, "factory-adversarial");
+  assert.equal(roles.security.skill, "factory-adversarial");
+  assert.equal(roles.ponytail.skill, "ponytail-review");
+  assert.equal(roles.triage.skill, "factory-triage");
+});
+
+test("missing assigned skill fails closed before dispatch", async () => {
+  const f = fixture();
+  f.agents.api.preflight.resolveSubagentLaunchContract = async () => ({
+    ok: true,
+    contract: { model: "p/m", skills: { resolved: [] }, tools: { effectiveAllowlist: ["read"] } },
+  });
+  let dispatched = false;
+  f.events.on("request", () => {
+    dispatched = true;
+  });
+  await assert.rejects(
+    f.agents.run("quality", "review", "/tmp", id),
+    /Required skill unavailable: factory-adversarial/,
+  );
+  assert.equal(dispatched, false);
 });

@@ -16,9 +16,11 @@ The image installs Node 24, Pi 1.5.2 and pi-subagents 0.88.0; the latter is inst
 
 ## Read-only live smoke
 
-From a configured standalone host shell, `npm run smoke:live` runs the same probe. It refuses `PI_SUBAGENT_CHILD=1` and does not modify inherited capability, security, budget, depth, or model settings. Run it from the project root; it can incur model usage and does not run factory delivery or GitHub CLI.
+From a configured standalone host shell with the factory installed as a Pi package, `npm run smoke:live` runs the same probe. It refuses `PI_SUBAGENT_CHILD=1` and does not modify inherited capability, security, budget, depth, or model settings. Run it from the project root; it can incur model usage and does not run factory delivery or GitHub CLI.
 
-Mount only the two existing agent definitions and the installed review skill, plus optional Pi auth. The copies go into the container's ephemeral home; host files remain read-only. The mounted definitions retain their model assignments; built-in agents use container defaults. Host pi-subagents `agentOverrides`, `defaultModel`, and `defaultProvider` settings are not copied, so built-in agents may use different models; check availability and authentication before running. The smoke makes real model calls and can incur charges, but does not invoke GitHub delivery. Do not pass a GitHub token.
+**Docker prerequisite:** the stock image and mounts below do not provide the separately configured `architect` agent or its pi-web-access provider. Factory preflight will fail until a container-compatible architect and web provider are installed and configured in the image; see [compatibility](../COMPATIBILITY.md). The stock image does not install that provider. Use the configured standalone host probe in the meantime.
+
+Mount the two existing agent definitions and the installed review skill, plus optional Pi auth. The copies go into the container's ephemeral home; host files remain read-only. The mounted definitions retain their model assignments; built-in agents use container defaults. Host pi-subagents `agentOverrides`, `defaultModel`, and `defaultProvider` settings are not copied, so built-in agents may use different models; check availability and authentication before running. The smoke makes real model calls and can incur charges, but does not invoke GitHub delivery. Do not pass a GitHub token.
 
 ```sh
 docker run --rm --network bridge \
@@ -29,7 +31,7 @@ docker run --rm --network bridge \
   pi-factory-test smoke
 ```
 
-Alternatively omit the auth mount and pass `-e OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`) from your environment. A mounted auth file is copied with mode 600. API variables are visible to container processes; don't share them with untrusted code. The smoke checks authentication and launches a read-only reviewer; it does not exercise the complete pipeline.
+Alternatively omit the auth mount and pass `-e OPENAI_API_KEY` (or `ANTHROPIC_API_KEY` / `GEMINI_API_KEY`) from your environment. A mounted auth file is copied with mode 600. API variables are visible to container processes; don't share them with untrusted code. The smoke checks authentication and delegates five read-only content probes, requiring each child to read its assigned planning, challenge, adversarial, triage or ponytail-review skill and quote actual content. It does not exercise the complete pipeline. The image installs the factory as a Pi package so native skill discovery also works in the disposable repository.
 
 Host local delivery is available as described in the project README. The container live entrypoint requires GitHub configuration, and factory requests select GitHub delivery for github.com origins.
 

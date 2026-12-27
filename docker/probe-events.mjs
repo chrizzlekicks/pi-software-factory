@@ -9,8 +9,15 @@ export function decodeProbeEvent(event) {
   }
   try {
     const probe = JSON.parse(event.message.slice("pi-factory-live:".length));
-    if (probe && ["preflight", "terminal", "result", "error"].includes(probe.probe)) {
+    if (probe && ["preflight", "terminal", "skill", "result", "error"].includes(probe.probe)) {
       return probe;
     }
   } catch {}
+}
+
+export function firstParagraph(body) {
+  return body
+    .trim()
+    .split(/\r?\n[\t ]*\r?\n/, 1)[0]
+    .trim();
 }

@@ -30,11 +30,12 @@ const worker = {
 };
 const reviewBase = { agent: "reviewer", readOnly: true };
 const reviewSchema = object({ summary: text, findings, coverage });
-const review = { ...reviewBase, schema: reviewSchema };
+const review = { ...reviewBase, skill: "factory-adversarial", schema: reviewSchema };
 
 export const roles = {
   planner: {
     agent: "architect",
+    skill: "factory-planning",
     readOnly: false,
     schema: object({
       summary: text,
@@ -47,6 +48,7 @@ export const roles = {
   },
   challenger: {
     agent: "oracle",
+    skill: "factory-challenge",
     readOnly: true,
     schema: object({ approved: flag, findings: texts }),
   },
@@ -66,6 +68,7 @@ export const roles = {
   },
   triage: {
     agent: "reviewer",
+    skill: "factory-triage",
     readOnly: true,
     schema: object({
       findings: { ...findings, maxItems: MAX_TRIAGE_FINDINGS },
