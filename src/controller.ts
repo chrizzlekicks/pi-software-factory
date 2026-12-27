@@ -3,6 +3,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Git, execute, validatePlan, validCommitSubject } from "./git.ts";
+import { evidenceRoles, preservesCandidate, reviewRoles } from "./roles.ts";
+import type { Role } from "./roles.ts";
 import {
   Store,
   validateFinalFindings,
@@ -15,7 +17,7 @@ import type { Run, Phase, Plan, Finding, Command } from "./state.ts";
 export interface Agents {
   preflight(cwd: string): Promise<void>;
   run(
-    role: string,
+    role: Role,
     task: string,
     cwd: string,
     identity: { requestId: string; ownerRunId: string; nodeId: string },
@@ -406,7 +408,7 @@ export class Factory {
     }
   }
 
-  private async agent(role: string, task: string, retainActive = false) {
+  private async agent(role: Role, task: string, retainActive = false) {
     this.boundary();
     const s = this.state;
     const identity = {
@@ -418,7 +420,7 @@ export class Factory {
     this.save();
     this.abort = new AbortController();
     const revision = s.worktree ? this.git.head(s.worktree) : s.baseRevision;
-    const readonly = ["tester", "quality", "security", "ponytail", "docs", "triage"].includes(role);
+    const readonly = preservesCandidate(role);
     const snapshot = readonly ? this.git.snapshot(s) : undefined;
     const result = await this.agents.run(role, task, this.checkout(s), identity, this.abort.signal);
     if (readonly && this.git.snapshot(s) !== snapshot) {
@@ -434,7 +436,7 @@ export class Factory {
     return result;
   }
 
-  private async mutation(role: string, task: string) {
+  private async mutation(role: Role, task: string) {
     const s = this.state;
     this.git.unchanged(s, this.currentRevision(s));
     const before = this.git.head(this.checkout(s));
@@ -580,7 +582,7 @@ export class Factory {
     if (this.git.snapshot(s) !== s.candidateSnapshot) {
       throw new Error("Candidate changed while preparing review");
     }
-    await ["quality", "security", "ponytail"].reduce(async (previous, role) => {
+    await reviewRoles.reduce(async (previous, role) => {
       await previous;
       const focus =
         role === "quality"
@@ -903,7 +905,11 @@ export class Factory {
           }
           if (await this.triage(findings, passed)) {
             if (s.repairs >= 5) {
-              if (s.delivery !== "github" || s.redDeliveryPolicy !== "draft-after-repairs" || (s.completedRepairs ?? 0) < 5) {
+              if (
+                s.delivery !== "github" ||
+                s.redDeliveryPolicy !== "draft-after-repairs" ||
+                (s.completedRepairs ?? 0) < 5
+              ) {
                 throw new Error("Five repair cycles exhausted");
               }
               s.step = "deliver";
@@ -965,7 +971,11 @@ export class Factory {
           const revision = finalRevision;
           const failed = !s.documented || s.findings.some((f) => f.blocking && f.confirmed);
           if (failed) {
-            s.verificationVerdict = { status: "failed", revision, reason: "Quality gate failed after five repair cycles" };
+            s.verificationVerdict = {
+              status: "failed",
+              revision,
+              reason: "Quality gate failed after five repair cycles",
+            };
           }
           s.deliveryIntent = revision;
           this.save();
@@ -1038,14 +1048,19 @@ export class Factory {
     if (!s.candidateSnapshot || (!finalized && this.git.snapshot(s) !== s.candidateSnapshot)) {
       throw new Error("Candidate changed since verification");
     }
-    const red = s.delivery === "github" && s.redDeliveryPolicy === "draft-after-repairs" && (s.completedRepairs ?? 0) >= 5 &&
-      (!finalized || (s.verificationVerdict?.status === "failed" && s.verificationVerdict.revision === s.revision));
+    const red =
+      s.delivery === "github" &&
+      s.redDeliveryPolicy === "draft-after-repairs" &&
+      (s.completedRepairs ?? 0) >= 5 &&
+      (!finalized ||
+        (s.verificationVerdict?.status === "failed" &&
+          s.verificationVerdict.revision === s.revision));
     validateFinalFindings(s, red);
     if (!red && (!s.documented || s.findings.some((f) => f.blocking && f.confirmed))) {
       throw new Error("Final quality gate failed");
     }
     const current = s.evidence.filter((e) => e.revision === s.revision && e.round === s.round);
-    for (const role of ["tester", "quality", "security", "ponytail", "docs", "triage"]) {
+    for (const role of evidenceRoles) {
       if (!current.some((e) => e.role === role)) {
         throw new Error("Missing final evidence: " + role);
       }
@@ -1060,11 +1075,17 @@ export class Factory {
           (!red && e.result.code !== 0) ||
           JSON.stringify(e.result.command) !== JSON.stringify(this.planValue.verification[i]),
       ) ||
-      !current.some((e) => e.role === "tester" && isRecord(e.result) && typeof e.result.passed === "boolean" && (red || e.result.passed === true))
+      !current.some(
+        (e) =>
+          e.role === "tester" &&
+          isRecord(e.result) &&
+          typeof e.result.passed === "boolean" &&
+          (red || e.result.passed === true),
+      )
     ) {
       throw new Error("Final verification did not pass");
     }
-    for (const role of ["quality", "security", "ponytail"]) {
+    for (const role of reviewRoles) {
       const review = current.find((e) => e.role === role)?.result;
       if (!isRecord(review)) {
         throw new Error("Invalid final review");
