@@ -34,3 +34,5 @@ For web research, configure the built-in pi-subagents `researcher` through `~/.p
 ```
 
 This changes fields on the built-in agent, not its research prompt; do not create a researcher agent file. The planner instructs researcher to call `web_enable` first. Architect delegation must allow both `scout` and `researcher` (including any `allowedAgents` restriction). The architect routes repository inspection to scout and external research to researcher. Researcher launch and web availability are not checked by factory preflight; project agent overrides can change the resolved configuration.
+
+Factory role schemas and capability policy live in `src/roles.ts`; `roles` remains re-exported from `src/agents.ts` for existing consumers. Role typing does not replace runtime role validation. Candidate-preservation checks are separate from tool ceilings: the tester may run bash but must not change the candidate, while the read-only challenger is not part of that evidence-stage check.

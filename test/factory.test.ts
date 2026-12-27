@@ -2993,7 +2993,7 @@ test("red no-op blocks instead of reporting success", async (t) => {
   const f = fixture(t, 99);
   const run = f.factory.agents.run;
   f.factory.agents.run = async (...args) => {
-    if (args[0] === "worker" || args[0] === "repair") return { summary: "No changes", scopeChange: "" };
+    if (args[0] === "worker" || args[0] === "repair") { return { summary: "No changes", scopeChange: "" }; }
     return run(...args);
   };
   await f.factory.request("change app", "github");
@@ -3007,7 +3007,7 @@ test("incomplete triage after five repairs delivers red draft", async (t) => {
   const f = fixture(t);
   const run = f.factory.agents.run;
   f.factory.agents.run = async (...args) => {
-    if (args[0] === "triage") return { findings: [], complete: false, completionEvidence: "Missing behavior", commitSubject: "fix: update app" };
+    if (args[0] === "triage") { return { findings: [], complete: false, completionEvidence: "Missing behavior", commitSubject: "fix: update app" }; }
     return run(...args);
   };
   await f.factory.request("change app", "github");

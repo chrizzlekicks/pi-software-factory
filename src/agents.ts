@@ -6,96 +6,12 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import type { Agents } from "./controller.ts";
-import { MAX_TRIAGE_FINDINGS } from "./state.ts";
+import { getRole, rolePolicy, roles } from "./roles.ts";
+import type { Role } from "./roles.ts";
+export { roles } from "./roles.ts";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object";
-
-const object = (properties: Record<string, unknown>, required = Object.keys(properties)) => ({
-  type: "object",
-  properties,
-  required,
-  additionalProperties: false,
-});
-const text = { type: "string" },
-  flag = { type: "boolean" };
-const texts = { type: "array", items: text, maxItems: 64 };
-const coverage = {
-  type: "array",
-  items: text,
-  description:
-    "Only exact repository-relative changed paths fully reviewed; no descriptions or context paths.",
-};
-const command = object({ command: text, args: texts, purpose: text });
-const finding = object(
-  { id: text, blocking: flag, evidence: text, confirmed: flag, reproduction: command },
-  ["id", "blocking", "evidence"],
-);
-const findings = { type: "array", items: finding, maxItems: 64 };
-export const roles: Record<
-  string,
-  { agent: string; readOnly: boolean; schema: unknown; skill?: string }
-> = {
-  planner: {
-    agent: "architect",
-    readOnly: false,
-    schema: object({
-      summary: text,
-      tasks: { ...texts, minItems: 1 },
-      files: { ...texts, minItems: 1 },
-      risks: texts,
-      dependencies: texts,
-      verification: { type: "array", items: command, minItems: 1, maxItems: 16 },
-    }),
-  },
-  challenger: {
-    agent: "oracle",
-    readOnly: true,
-    schema: object({ approved: flag, findings: texts }),
-  },
-  worker: {
-    agent: "worker",
-    readOnly: false,
-    schema: object({ summary: text, scopeChange: text }),
-  },
-  repair: {
-    agent: "worker",
-    readOnly: false,
-    schema: object({ summary: text, scopeChange: text }),
-  },
-  tester: {
-    agent: "test-runner",
-    readOnly: false,
-    schema: object({ passed: flag, summary: text, commands: { type: "array", items: command } }),
-  },
-  quality: {
-    agent: "reviewer",
-    readOnly: true,
-    schema: object({ summary: text, findings, coverage }),
-  },
-  security: {
-    agent: "reviewer",
-    readOnly: true,
-    schema: object({ summary: text, findings, coverage }),
-  },
-  ponytail: {
-    agent: "reviewer",
-    readOnly: true,
-    skill: "ponytail-review",
-    schema: object({ summary: text, findings, coverage }),
-  },
-  triage: {
-    agent: "reviewer",
-    readOnly: true,
-    schema: object({
-      findings: { ...findings, maxItems: MAX_TRIAGE_FINDINGS },
-      complete: flag,
-      completionEvidence: text,
-      commitSubject: text,
-    }),
-  },
-  docs: { agent: "docs-auditor", readOnly: true, schema: object({ summary: text, changes: flag }) },
-};
 
 export async function loadSubagents(hostModules: Record<string, unknown>) {
   const require = createRequire(import.meta.url);
@@ -145,47 +61,17 @@ export class PiAgents implements Agents {
     this.progress = progress;
   }
 
-  private ceiling(role: string) {
-    const r = roles[role];
-    if (!r) {
-      throw new Error("Unknown factory role");
-    }
+  private ceiling(role: Role) {
+    getRole(role);
     return this.api.ceiling.registerSubagentCapabilityCeiling({
       sessionId: this.ctx.sessionManager.getSessionId(),
       source: "pi-factory:" + role,
-      ceiling: {
-        allowedAgents: role === "planner" ? ["architect", "scout", "researcher"] : [r.agent],
-        allowedTools:
-          role === "planner"
-            ? [
-                "read",
-                "grep",
-                "find",
-                "ls",
-                "bash",
-                "write",
-                "subagent",
-                "web_enable",
-                "web_search",
-                "source_check",
-                "fetch_content",
-                "get_search_content",
-              ]
-            : r.readOnly
-              ? ["read", "grep", "find", "ls"]
-              : role === "tester"
-                ? ["read", "bash"]
-                : ["read", "grep", "find", "ls", "bash", "edit", "write"],
-        denyExtensions: role !== "planner",
-      },
+      ceiling: rolePolicy(role),
     });
   }
 
-  private async contract(role: string, cwd: string) {
-    const r = roles[role];
-    if (!r) {
-      throw new Error("Unknown factory role");
-    }
+  private async contract(role: Role, cwd: string) {
+    const r = getRole(role);
     const result = await this.api.preflight.resolveSubagentLaunchContract({
       agent: r.agent,
       task: "Factory preflight",
@@ -240,8 +126,9 @@ export class PiAgents implements Agents {
       }
     }
     if (r.readOnly) {
+      const allowedTools = new Set([...rolePolicy(role).allowedTools, "structured_output"]);
       const unexpected = result.contract.tools.effectiveAllowlist.filter(
-        (t: string) => !["read", "grep", "find", "ls", "structured_output"].includes(t),
+        (t: string) => !allowedTools.has(t),
       );
       if (unexpected.length) {
         throw new Error(`Cannot enforce read-only agent tools: ${unexpected.join(", ")}`);
@@ -302,7 +189,7 @@ export class PiAgents implements Agents {
 
   async preflight(cwd: string) {
     await this.ownerReady();
-    for (const role of Object.keys(roles)) {
+    for (const role of Object.keys(roles) as Role[]) {
       const ceiling = this.ceiling(role);
       try {
         // oxlint-disable-next-line no-await-in-loop -- Dispose each role's temporary capability ceiling before configuring the next.
@@ -314,17 +201,14 @@ export class PiAgents implements Agents {
   }
 
   async run(
-    role: string,
+    role: Role,
     task: string,
     cwd: string,
     identity: { requestId: string; ownerRunId: string; nodeId: string },
     signal?: AbortSignal,
   ) {
     await this.ownerReady();
-    const r = roles[role];
-    if (!r) {
-      throw new Error("Unknown factory role");
-    }
+    const r = getRole(role);
     const ceiling = this.ceiling(role);
     try {
       await this.contract(role, cwd);
