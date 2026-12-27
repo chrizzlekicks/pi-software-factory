@@ -12,11 +12,14 @@ See [compatibility](COMPATIBILITY.md) for tested versions and integration limits
 
 ## Install and use
 
-Install this directory as a Pi package, or load the extension explicitly from your repository checkout:
+Install this directory as a Pi package, then start Pi:
 
 ```sh
-pi -e /absolute/path/to/pi-software-factory/src/index.ts
+pi install /absolute/path/to/pi-software-factory
+pi
 ```
+
+Explicit `-e` loading also requires separate skill configuration as described below.
 
 In Pi, submit a request with `/factory <description>`. Delivery is GitHub for github.com origins and local when there is no origin. Other origins are unsupported; GitHub delivery does not fall back on failure. The request launches planning and implementation without an approval step. The trusted planner may delegate inspection and retrieve web content; nested agents and loaded extensions can have side effects.
 
@@ -48,3 +51,7 @@ When a scope revision removes an existing verification command, the planner rece
 A read-only challenger reviews the plan. Explicit signoff with no findings permits implementation. Rejections trigger a guarded planner revision and another review, up to three reviews total; a third valid rejection permits implementation with unresolved findings passed to the worker and reviewers. Revisions cannot expand allowed paths or remove verification commands; semantic scope remains protected by instructions rather than mechanical enforcement.
 
 Planning progress is persisted as optional `planning: { next, reviews, unresolved }`, where `next` is `review`, `revise`, `approved`, `exhausted`, or `blocked`, and each review records `planRevision`, `approved`, and `findings`. Completed boundaries resume without repeating a review. An uncertain active operation fails closed and requires inspection rather than assuming it completed safely. Legacy state without planning metadata is only recoverable when its plan history is unambiguous.
+
+## Factory methods and installation
+
+Install this directory as a Pi package (for example `pi install /absolute/path/to/pi-software-factory`) so native Pi skill discovery can find the factory planning, challenge, adversarial and triage skills even in a separate worktree. Restart Pi after installation. These methods are assigned explicitly to their respective agents; `ponytail-review` remains separately installed. The extension's task contracts and safety constraints remain in `src/tasks.ts`. Loading with `-e` alone does not register package skills; if using that form, configure the four `skills/factory-*` directories in Pi's skill settings separately. Existing `-e` users should install the package or configure those skill paths before upgrading.

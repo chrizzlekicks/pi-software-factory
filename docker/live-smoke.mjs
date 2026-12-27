@@ -20,6 +20,8 @@ try {
   execFileSync("git", ["init", "-q", repo]);
   const probe = join(root, "probe.ts");
   const agents = pathToFileURL(resolve("src/agents.ts")).href;
+  const probeEvents = pathToFileURL(resolve("docker/probe-events.mjs")).href;
+  const roles = pathToFileURL(resolve("src/roles.ts")).href;
   writeFileSync(
     probe,
     `
@@ -31,6 +33,9 @@ import * as typebox from 'typebox';
 import * as typeboxCompile from 'typebox/compile';
 import * as typeboxValue from 'typebox/value';
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { firstParagraph } from ${JSON.stringify(probeEvents)};
+import { getRole, rolePolicy } from ${JSON.stringify(roles)};
 import { loadSubagents, PiAgents } from ${JSON.stringify(agents)};
 export default function(pi) {
   pi.registerCommand('factory-live-probe', { description: 'Read-only factory agent probe', handler: async (_args, ctx) => {
@@ -40,18 +45,48 @@ export default function(pi) {
       const adapter = new PiAgents(pi, ctx, api, event => { if (event.status === 'completed') report({ probe: 'terminal', event }); });
       await adapter.preflight(ctx.cwd);
       report({ probe: 'preflight', ok: true, parentModel: ctx.model && ctx.model.provider + '/' + ctx.model.id });
-      const result = await adapter.run('quality', 'Read only: inspect this empty disposable repository and return a short summary and an empty findings array.', ctx.cwd, { requestId: randomUUID(), ownerRunId: randomUUID(), nodeId: 'live-probe' });
-      report({ probe: 'result', result });
+      for (const [role, skill, field] of [
+        ['planner', 'factory-planning', 'summary'],
+        ['challenger', 'factory-challenge', 'findings'],
+        ['quality', 'factory-adversarial', 'summary'],
+        ['triage', 'factory-triage', 'completionEvidence'],
+        ['ponytail', 'ponytail-review', 'summary'],
+      ]) {
+        const definition = getRole(role);
+        const ceiling = api.ceiling.registerSubagentCapabilityCeiling({ sessionId: ctx.sessionManager.getSessionId(), source: 'pi-factory:' + role, ceiling: rolePolicy(role) });
+        let contract;
+        try {
+          const resolved = await api.preflight.resolveSubagentLaunchContract({
+            agent: definition.agent, task: 'Factory preflight', cwd: ctx.cwd, context: 'fresh', skill: definition.skill, outputSchema: definition.schema,
+            parentModel: ctx.model, projectTrusted: ctx.isProjectTrusted(), availableModels: ctx.modelRegistry.getAvailable(),
+            knownProviders: () => ctx.modelRegistry.getAll().map(m => m.provider), scopedModelIds: ctx.scopedModels.map(m => m.model.provider + '/' + m.model.id),
+            parentSessionId: ctx.sessionManager.getSessionId(), parentSessionFile: ctx.sessionManager.getSessionFile(), runtimeSnapshotHost: pi,
+            intercomBridge: { mode: 'off' }, capabilityCeiling: api.ceiling.resolveCurrentSubagentCapabilityCeiling(ctx.sessionManager.getSessionId()),
+          });
+          if (!resolved.ok) throw new Error('Skill resolution failed for ' + role + ': ' + resolved.message);
+          contract = resolved.contract;
+        } finally { ceiling.dispose(); }
+        const resolvedSkill = contract.skills.resolved.find(s => s.name === skill);
+        if (!resolvedSkill) throw new Error('Assigned skill unavailable for ' + role);
+        const quote = firstParagraph(codingAgent.stripFrontmatter(readFileSync(resolvedSkill.path, 'utf8')));
+        if (!quote) throw new Error('Assigned skill has no body for ' + role);
+        const task = 'Read only. Read the assigned ' + skill + ' SKILL.md using the available skill location. Quote the first paragraph after the frontmatter of the skill body exactly. Put only the exact quote in ' + field + (field === 'findings' ? ' as the only array item' : '') + '. Fill other required structured fields with valid minimal values. Do not edit or run commands.';
+        const result = await adapter.run(role, task, ctx.cwd, { requestId: randomUUID(), ownerRunId: randomUUID(), nodeId: 'live-probe-' + role });
+        const actual = field === 'findings' ? result.findings?.[0] : result[field];
+        if (typeof actual !== 'string' || actual.replace(/\\s+/g, ' ').trim() !== quote.replace(/\\s+/g, ' ').trim()) throw new Error('Assigned skill content mismatch for ' + role);
+        report({ probe: 'skill', role, ok: true });
+      }
+      report({ probe: 'result', ok: true });
     } catch (error) { report({ probe: 'error', error: String(error) }); }
     ctx.shutdown();
   }});
 }`,
   );
-  child = spawn(
-    "pi",
-    ["--mode", "rpc", "--no-session", "-e", resolve("src/index.ts"), "-e", probe],
-    { cwd: repo, detached: true, stdio: ["pipe", "pipe", "pipe"] },
-  );
+  child = spawn("pi", ["--mode", "rpc", "--no-session", "-e", probe], {
+    cwd: repo,
+    detached: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
   let buffer = "",
     result = false,
     loaded = false,
@@ -96,7 +131,7 @@ export default function(pi) {
     try {
       process.kill(-child.pid, "SIGKILL");
     } catch {}
-  }, 180_000);
+  }, 600_000);
   const code = await new Promise((resolveExit, reject) => {
     child.once("error", reject);
     child.once("exit", resolveExit);

@@ -3,6 +3,8 @@
 !package.json
 !README.md
 !COMPATIBILITY.md
+!skills/
+!skills/**
 !src/
 !src/**
 !test/

@@ -13,6 +13,21 @@ import {
   MAX_TRIAGE_FINDINGS,
 } from "./state.ts";
 import type { Run, Phase, Plan, Finding, Command } from "./state.ts";
+import {
+  planningTask,
+  mutationTask,
+  scopeRevisionTask,
+  testingTask,
+  reviewTask,
+  triageTask,
+  planChallengeTask,
+  planRevisionTask,
+  documentationTask,
+  repairTask,
+  reviewFocus,
+  coverageCorrection,
+  scopeFeedback,
+} from "./tasks.ts";
 
 export interface Agents {
   preflight(cwd: string): Promise<void>;
@@ -183,12 +198,7 @@ export class Factory {
       this.save();
       await this.agents.preflight(this.checkout(this.state));
       const snapshot = this.git.snapshot(this.state);
-      const plan = validatePlan(
-        await this.agent(
-          "planner",
-          `Delegate repository inspection to scout and, when useful, web research to researcher, instructing it to call web_enable first. Do not implement changes. Plan this request: ${request}\nReturn dependencies, risks, exact allowed file paths (directory prefixes end in /), ordered tasks and concrete build/test/black-box verification commands as executable + argv. Include documentation paths. Inspect affected callers and legacy/upgrade paths; do not assume a shared helper change covers them. Map each material risk or invariant to concrete implementation tasks and observable verification, including runtime isolation and regression coverage where relevant. Check required special environment availability before implementation; if unavailable, explicitly block or obtain approval for a fallback, and never present fallback evidence as equivalent. Check that tasks and verification actually satisfy the architectural constraints. Propose at least one task, file path and verification command; make reasonable assumptions and record them in risks. No implementation.`,
-        ),
-      );
+      const plan = validatePlan(await this.agent("planner", planningTask(request)));
       this.boundary();
       if (this.git.snapshot(this.state) !== snapshot) {
         throw new Error("Planner changed worktree");
@@ -442,7 +452,12 @@ export class Factory {
     const before = this.git.head(this.checkout(s));
     const result = (await this.agent(
       role,
-      `${task}\nUnresolved planning findings: ${JSON.stringify(s.planning?.unresolved ?? [])}. Current validated plan revision ${s.planRevision}: ${JSON.stringify(this.planValue)}\nReport necessary scope changes in scopeChange. Install project-defined dependencies if needed. Never commit, push, create PRs, change branches/worktrees, alter Git metadata, or weaken verification. Preserve existing changes. Return summary and scopeChange (empty when none).`,
+      mutationTask(
+        task,
+        JSON.stringify(s.planning?.unresolved ?? []),
+        s.planRevision,
+        JSON.stringify(this.planValue),
+      ),
     )) as { summary: string; scopeChange: string };
     if (this.git.head(this.checkout(s)) !== before) {
       throw new Error("Worker changed Git HEAD; inspect before recovery");
@@ -470,7 +485,13 @@ export class Factory {
       const revise = async (attempt: number): Promise<void> => {
         const response = await this.agent(
           "planner",
-          `READ ONLY revise scope and verification for request ${s.request}. Existing plan: ${JSON.stringify(previous)}. Changed paths: ${JSON.stringify(this.git.changed(s))}. Requested revision: ${result.scopeChange}. Include every changed path; preserve or strengthen verification. Keep material risks and invariants mapped to concrete tasks and observable verification, inspect affected callers and legacy/upgrade paths, and check tasks against architectural constraints. Check required special environment availability before implementation; if unavailable, explicitly block or obtain approval for a fallback, without claiming equivalent evidence. Do not edit.${feedback}`,
+          scopeRevisionTask(
+            s.request,
+            JSON.stringify(previous),
+            JSON.stringify(this.git.changed(s)),
+            result.scopeChange,
+            feedback,
+          ),
         );
         if (this.git.snapshot(s) !== snapshot) {
           throw new Error("Planner changed the candidate during scope revision");
@@ -491,7 +512,7 @@ export class Factory {
           revised = candidate;
           return;
         }
-        feedback = `\nValidation failed: Scope revision removed an existing verification command. Restore each missing command exactly, including arguments and purpose: ${JSON.stringify(missing)}.`;
+        feedback = scopeFeedback(JSON.stringify(missing));
         if (attempt < 2) {
           await revise(attempt + 1);
         }
@@ -548,7 +569,7 @@ export class Factory {
     this.git.unchanged(s, this.currentRevision(s));
     const result = (await this.agent(
       "tester",
-      `Independently verify revision ${s.revision}. Run all validated commands: ${JSON.stringify(this.planValue.verification)}. Include build, tests and black-box smoke tests as applicable. Do not edit tracked files/install dependencies or weaken tests. Return passed, summary, commands actually run. Missing verification is a failure.`,
+      testingTask(s.revision, JSON.stringify(this.planValue.verification)),
     )) as { passed: boolean; summary: string; commands: Command[] };
     this.git.unchanged(s, this.currentRevision(s));
     if (
@@ -584,12 +605,7 @@ export class Factory {
     }
     await reviewRoles.reduce(async (previous, role) => {
       await previous;
-      const focus =
-        role === "quality"
-          ? "architecture, code quality and simplicity"
-          : role === "security"
-            ? "correctness, security, silent bugs and edge cases"
-            : "the installed ponytail-review skill: independently review correctness, safety, load, tests and unnecessary code";
+      const focus = reviewFocus(role);
       let correction = "";
       const review = async (): Promise<{
         summary: string;
@@ -598,7 +614,16 @@ export class Factory {
       }> => {
         const r = (await this.agent(
           role,
-          `Independent adversarial READ-ONLY review of ${s.worktree}, changes from ${s.baseRevision}. Focus on ${focus}. Read the entire review material at ${material}, using read offsets and limits to page large text, and inspect connected code. Fully inspect every changed path: ${JSON.stringify(paths)}. Plan: ${JSON.stringify(this.planValue)}. Unresolved planning findings: ${JSON.stringify(s.planning?.unresolved ?? [])}. Return summary, findings with unique id, blocking boolean and concrete evidence/file paths. Coverage must contain only the exact repository-relative changed path strings, each once, with no descriptions, artifact paths or context paths; mention context separately in summary or findings. Never claim coverage of unreadable or uninspected material. No shell or edits. ${correction}`,
+          reviewTask(
+            s.worktree,
+            s.baseRevision,
+            focus,
+            material,
+            JSON.stringify(paths),
+            JSON.stringify(this.planValue),
+            JSON.stringify(s.planning?.unresolved ?? []),
+            correction,
+          ),
         )) as { summary: string; findings: Finding[]; coverage: string[] };
         this.git.unchanged(s, this.currentRevision(s));
         if (this.git.snapshot(s) !== s.candidateSnapshot) {
@@ -620,7 +645,7 @@ export class Factory {
         }
         s.coverageRetries = (s.coverageRetries ?? 0) + 1;
         this.save();
-        correction = `Previous response was invalid: ${diagnostic}. Reinspect the material and changed paths before responding; do not invent coverage. If anything is unreadable or uninspected, omit it from coverage.`;
+        correction = coverageCorrection(diagnostic);
         return review();
       };
       const r = await review();
@@ -662,7 +687,15 @@ export class Factory {
       });
     const result = (await this.agent(
       "triage",
-      `READ ONLY determine whether the full request is complete, with concrete completionEvidence. Provide commitSubject describing the actual full verified task delta, not the request or plan title: one meaningful Conventional Commits line, type[(scope)][!]: description, at most 72 characters; type must be docs, fix, feat, refactor, test, chore, build, ci, perf, revert or style. Base it on the complete change material and verification evidence. Request: ${s.request}. Plan: ${JSON.stringify(this.planValue)}. Changed paths: ${JSON.stringify(this.git.changed(s))}. Complete paged change material: ${join(this.store.dir, `review-${s.id}-${s.round}.md`)}. Verification and review status: ${JSON.stringify(evidence)}. Command output artifacts contain ordered JSON lines with stream, character offset, and text; page with read offsets and limits. Consolidate these findings: ${JSON.stringify(findings)}. Confirm suspected defects with concrete source evidence. Reject only with explicit contradictory evidence. Return EVERY original id exactly once, blocking, confirmed boolean, evidence, and optional reproduction executable/argv using ONLY a planned verification command from ${JSON.stringify(this.planValue.verification)}. Test-failure cannot be rejected. No edits or shell.`,
+      triageTask(
+        s.request,
+        JSON.stringify(this.planValue),
+        JSON.stringify(this.git.changed(s)),
+        join(this.store.dir, `review-${s.id}-${s.round}.md`),
+        JSON.stringify(evidence),
+        JSON.stringify(findings),
+        JSON.stringify(this.planValue.verification),
+      ),
     )) as {
       findings: Finding[];
       complete: boolean;
@@ -750,7 +783,7 @@ export class Factory {
     if (p.next === "review") {
       const result = await this.agent(
         "challenger",
-        `READ ONLY review this plan for request ${s.request}. Return approved boolean and actionable findings as strings: ${JSON.stringify(this.planValue)}`,
+        planChallengeTask(s.request, JSON.stringify(this.planValue)),
         true,
       );
       this.boundary();
@@ -785,7 +818,11 @@ export class Factory {
     const candidate = validatePlan(
       await this.agent(
         "planner",
-        `READ ONLY revise the plan for ${s.request}. Existing plan: ${JSON.stringify(previous)}. Findings: ${JSON.stringify(p.reviews.at(-1)?.findings)}. Do not expand original scope or allowed paths, or weaken verification. Do not edit.`,
+        planRevisionTask(
+          s.request,
+          JSON.stringify(previous),
+          JSON.stringify(p.reviews.at(-1)?.findings),
+        ),
         true,
       ),
     );
@@ -880,10 +917,10 @@ export class Factory {
           const passed = await this.tests();
           const findings = await this.reviews();
           this.save("documenting");
-          const docs = (await this.agent(
-            "docs",
-            `READ ONLY audit documentation against request ${s.request} and the full implementation. Return summary and whether changes are needed. No edits or shell.`,
-          )) as { summary: string; changes: boolean };
+          const docs = (await this.agent("docs", documentationTask(s.request))) as {
+            summary: string;
+            changes: boolean;
+          };
           this.git.unchanged(s, this.currentRevision(s));
           if (
             !docs ||
@@ -926,10 +963,7 @@ export class Factory {
           this.save("repairing");
           s.repairs++;
           this.save();
-          await this.mutation(
-            "repair",
-            `Repair only confirmed blocking findings: ${JSON.stringify(s.findings)}`,
-          );
+          await this.mutation("repair", repairTask(JSON.stringify(s.findings)));
           s.completedRepairs = (s.completedRepairs ?? 0) + 1;
           s.step = "verify";
           s.documented = false;

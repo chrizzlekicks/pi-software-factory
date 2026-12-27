@@ -96,8 +96,9 @@ function fixture(t: TestContext, failures = 0) {
         return { passed: ++testRuns > failures, summary: "Tests", commands: plan.verification };
       }
       if (role === "triage") {
-        const input = task.split("Consolidate these findings: ")[1]?.split(". Confirm")[0];
-        const findings = JSON.parse(input ?? "[]") as EvidenceFinding[];
+        const match = /Consolidate these findings: ([\s\S]*?)\. Return EVERY original id exactly once/.exec(task);
+        assert.ok(match, "triage prompt must include findings and their output contract");
+        const findings = JSON.parse(present(match[1])) as EvidenceFinding[];
         return {
           findings: findings.map((f) => ({ ...f, confirmed: true })),
           complete: true,

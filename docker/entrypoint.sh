@@ -50,4 +50,4 @@ else
   [ -d /workspace/repo/.git ] && [ "$(git -C /workspace/repo remote get-url origin)" = "$FACTORY_REPO_URL" ] || { echo 'Existing /workspace/repo does not match URL; preserve it and use a different volume' >&2; exit 2; }
 fi
 cd /workspace/repo
-exec pi -e /opt/factory/src/index.ts
+exec pi
