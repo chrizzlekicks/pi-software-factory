@@ -58,7 +58,14 @@ with tempfile.TemporaryDirectory(prefix="factory-verify-") as temp:
         requests.append({"id": "status", "type": "prompt", "message": "/factory status"})
     (evidence / f"{mode}-request.jsonl").write_text("".join(json.dumps(r) + "\n" for r in requests))
     (evidence / f"{mode}-launch.json").write_text(json.dumps({"argv": command, "cwd": str(repo), "env": env}, indent=2) + "\n")
-    result = subprocess.run(command, input="".join(json.dumps(r) + "\n" for r in requests), cwd=repo, env=env, text=True, capture_output=True, timeout=30)
+    try:
+        result = subprocess.run(command, input="".join(json.dumps(r) + "\n" for r in requests), cwd=repo, env=env, text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired as error:
+        for suffix, output in (("stdout.jsonl", error.stdout), ("stderr.txt", error.stderr)):
+            (evidence / f"{mode}-{suffix}").write_bytes(output.encode() if isinstance(output, str) else output or b"")
+        after = snapshot()
+        (evidence / f"{mode}-state.json").write_text(json.dumps({"before": before, "after": after, "exit_code": None, "timed_out": True}, indent=2) + "\n")
+        raise
     (evidence / f"{mode}-stdout.jsonl").write_text(result.stdout)
     (evidence / f"{mode}-stderr.txt").write_text(result.stderr)
     after = snapshot()
