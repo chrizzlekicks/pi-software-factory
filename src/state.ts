@@ -175,11 +175,21 @@ export function validateFinalFindings(s: Run, allowRed = false) {
     fail();
   }
   const audits = current.filter((e) => e.role === "docs");
-  if (audits.length !== 1 || !isRecord(audits[0]?.result) || typeof audits[0].result.changes !== "boolean" || (!allowRed && audits[0].result.changes !== false)) {
+  if (
+    audits.length !== 1 ||
+    !isRecord(audits[0]?.result) ||
+    typeof audits[0].result.changes !== "boolean" ||
+    (!allowRed && audits[0].result.changes !== false)
+  ) {
     fail();
   }
   if (audits[0].result.changes === true) {
-    originals.push({ id: "docs-audit", blocking: true, confirmed: true, evidence: audits[0].result.summary });
+    originals.push({
+      id: "docs-audit",
+      blocking: true,
+      confirmed: true,
+      evidence: audits[0].result.summary,
+    });
   }
   const triages = current.filter((e) => e.role === "triage");
   if (triages.length !== 1) {
@@ -202,7 +212,14 @@ export function validateFinalFindings(s: Run, allowRed = false) {
   }
   if (triage.complete === false) {
     const incomplete = s.findings.filter((f) => f.id === "task-incomplete");
-    if (incomplete.length !== 1 || incomplete[0]?.blocking !== true || incomplete[0]?.confirmed !== true || incomplete[0]?.evidence !== triage.completionEvidence || incomplete[0]?.reproduction !== undefined || originals.some((f) => f.id === "task-incomplete")) {
+    if (
+      incomplete.length !== 1 ||
+      incomplete[0]?.blocking !== true ||
+      incomplete[0]?.confirmed !== true ||
+      incomplete[0]?.evidence !== triage.completionEvidence ||
+      incomplete[0]?.reproduction !== undefined ||
+      originals.some((f) => f.id === "task-incomplete")
+    ) {
       fail();
     }
   }
@@ -334,7 +351,8 @@ function validateRunFields(s: unknown): asserts s is Run {
     !integer(s.task) ||
     !integer(s.repairs) ||
     (s.coverageRetries !== undefined && (!integer(s.coverageRetries) || s.coverageRetries > 5)) ||
-    (s.completedRepairs !== undefined && (!integer(s.completedRepairs) || s.completedRepairs > s.repairs)) ||
+    (s.completedRepairs !== undefined &&
+      (!integer(s.completedRepairs) || s.completedRepairs > s.repairs)) ||
     s.repairs > 5 ||
     !integer(s.round) ||
     !integer(s.updated) ||
@@ -557,7 +575,10 @@ export function validateRun(s: unknown): asserts s is Run {
   validateRunFields(s);
   const fail: () => never = invalidState;
   if (s.step === "deliver") {
-    const red = s.delivery === "github" && s.redDeliveryPolicy === "draft-after-repairs" && (s.completedRepairs ?? 0) >= 5;
+    const red =
+      s.delivery === "github" &&
+      s.redDeliveryPolicy === "draft-after-repairs" &&
+      (s.completedRepairs ?? 0) >= 5;
     validateFinalFindings(s, red);
     const current = s.evidence.filter(
       (e: Evidence) => e.round === s.round && e.revision === s.revision,
@@ -578,7 +599,11 @@ export function validateRun(s: unknown): asserts s is Run {
           JSON.stringify(e.result.command) !== JSON.stringify(expected[i]),
       ) ||
       !current.some(
-        (e: Evidence) => e.role === "tester" && isRecord(e.result) && typeof e.result.passed === "boolean" && (red || e.result.passed === true),
+        (e: Evidence) =>
+          e.role === "tester" &&
+          isRecord(e.result) &&
+          typeof e.result.passed === "boolean" &&
+          (red || e.result.passed === true),
       ) ||
       ["quality", "security", "ponytail"].some(
         (role) => !current.some((e: Evidence) => e.role === role),

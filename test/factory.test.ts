@@ -2885,7 +2885,10 @@ test("persisted planning boundaries resume without replaying completed reviews",
           assert.equal(factory.state.revision, factory.state.baseRevision);
           assert.equal(factory.state.localReceipt, undefined);
           assert.equal(factory.state.pr, undefined);
-          assert.equal(readFileSync(join(present(factory.state.worktree), "app.txt"), "utf8"), "old");
+          assert.equal(
+            readFileSync(join(present(factory.state.worktree), "app.txt"), "utf8"),
+            "old",
+          );
           await assert.rejects(factory.resume(), /blocked/i);
           await assert.rejects(factory.drive(), /not runnable/i);
           assert.deepEqual(f.calls, ["planner"]);
@@ -2971,7 +2974,6 @@ test("planning completion interruption and pause retain uncertain active operati
   }
 });
 
-
 test("coverage retry leaves five actual repairs available", async (t) => {
   const f = fixture(t, 99);
   const run = f.factory.agents.run;
@@ -2993,12 +2995,17 @@ test("red no-op blocks instead of reporting success", async (t) => {
   const f = fixture(t, 99);
   const run = f.factory.agents.run;
   f.factory.agents.run = async (...args) => {
-    if (args[0] === "worker" || args[0] === "repair") { return { summary: "No changes", scopeChange: "" }; }
+    if (args[0] === "worker" || args[0] === "repair") {
+      return { summary: "No changes", scopeChange: "" };
+    }
     return run(...args);
   };
   await f.factory.request("change app", "github");
   assert.equal(f.factory.state.phase, "blocked");
-  assert.match(f.factory.state.error ?? "", /Verification failed and there are no changes to publish/);
+  assert.match(
+    f.factory.state.error ?? "",
+    /Verification failed and there are no changes to publish/,
+  );
   assert.notEqual(f.factory.state.noChanges, true);
   assert.equal(f.factory.state.deliveryIntent, undefined);
 });
@@ -3007,7 +3014,14 @@ test("incomplete triage after five repairs delivers red draft", async (t) => {
   const f = fixture(t);
   const run = f.factory.agents.run;
   f.factory.agents.run = async (...args) => {
-    if (args[0] === "triage") { return { findings: [], complete: false, completionEvidence: "Missing behavior", commitSubject: "fix: update app" }; }
+    if (args[0] === "triage") {
+      return {
+        findings: [],
+        complete: false,
+        completionEvidence: "Missing behavior",
+        commitSubject: "fix: update app",
+      };
+    }
     return run(...args);
   };
   await f.factory.request("change app", "github");
