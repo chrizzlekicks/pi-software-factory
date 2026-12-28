@@ -19,6 +19,8 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { validatePlan, validateCommand } from "./git.ts";
+import { advanceLedger, ledgerBlocks, validateLedger, verifiedRound } from "./ledger.ts";
+import type { ReviewLedger, Severity, Classification, Resolution } from "./ledger.ts";
 
 export type Phase =
   | "planning"
@@ -49,6 +51,14 @@ export type Finding = {
   confirmed?: boolean;
   evidence: string;
   reproduction?: Command;
+  severity?: Severity;
+  path?: string;
+  issue?: string;
+  classification?: Classification;
+  newEvidence?: string;
+  identity?: "distinct" | "uncertain";
+  identityEvidence?: string;
+  equivalent?: { round: number; id: string };
 };
 
 export type Evidence = {
@@ -105,6 +115,7 @@ export type Run = {
   executions: Evidence[];
   evidence: Evidence[];
   findings: Finding[];
+  reviewLedger?: ReviewLedger;
   pr?: { url: string; head: string; draft: boolean };
   localReceipt?: { revision: string; branch: string; worktree: string };
   deliveryIntent?: string | undefined;
@@ -133,6 +144,17 @@ function invalidState(): never {
 
 export function validateFinalFindings(s: Run, allowRed = false) {
   const fail: () => never = invalidFinalFindings;
+  if (!s.reviewLedger) {
+    fail();
+  }
+  validateLedger(s.reviewLedger);
+  if (
+    !s.reviewLedger.rounds.includes(s.round) ||
+    s.reviewLedger.entries.some((e) => e.round === s.round && e.snapshot !== s.candidateSnapshot) ||
+    (!allowRed && ledgerBlocks(s.reviewLedger))
+  ) {
+    fail();
+  }
   const current = s.evidence.filter((e) => e.round === s.round && e.revision === s.revision);
   const originals: Record<string, unknown>[] = [];
   for (const role of ["quality", "security", "ponytail"]) {
@@ -231,7 +253,7 @@ export function validateFinalFindings(s: Run, allowRed = false) {
       !saved ||
       typeof f.confirmed !== "boolean" ||
       (original.id === "test-failure" && (!f.confirmed || !f.blocking)) ||
-      (original.blocking && f.confirmed && !f.blocking) ||
+      (original.severity === "must-fix" && f.confirmed && !f.blocking) ||
       (!allowRed && f.confirmed && f.blocking) ||
       f.blocking !== saved.blocking ||
       f.confirmed !== saved.confirmed ||
@@ -303,7 +325,8 @@ function validateRunFields(s: unknown): asserts s is Run {
     const p = s.planning;
     if (
       !isRecord(p) ||
-      !["review", "revise", "approved", "blocked", "exhausted"].includes(String(p.next)) ||
+      typeof p.next !== "string" ||
+      !["review", "revise", "approved", "blocked", "exhausted"].includes(p.next) ||
       !Array.isArray(p.reviews) ||
       p.reviews.length > 3 ||
       !Array.isArray(p.unresolved) ||
@@ -367,7 +390,8 @@ function validateRunFields(s: unknown): asserts s is Run {
   if (
     s.verificationVerdict !== undefined &&
     (!isRecord(s.verificationVerdict) ||
-      !["failed", "incomplete", "verified"].includes(String(s.verificationVerdict.status)) ||
+      typeof s.verificationVerdict.status !== "string" ||
+      !["failed", "incomplete", "verified"].includes(s.verificationVerdict.status) ||
       !text(s.verificationVerdict.revision) ||
       s.verificationVerdict.revision !== s.revision ||
       !text(s.verificationVerdict.reason))
@@ -464,6 +488,9 @@ function validateRunFields(s: unknown): asserts s is Run {
       validateCommand(f.reproduction);
     }
   }
+  if (s.reviewLedger !== undefined) {
+    validateLedger(s.reviewLedger);
+  }
   if (!Array.isArray(s.executions) || !Array.isArray(s.evidence)) {
     fail();
   }
@@ -482,6 +509,98 @@ function validateRunFields(s: unknown): asserts s is Run {
           !Object.hasOwn(e, "result"),
       )
     ) {
+      fail();
+    }
+  }
+  if (s.reviewLedger) {
+    const ledger = s.reviewLedger as ReviewLedger;
+    const triages = s.evidence.filter((e: Evidence) => e.role === "triage");
+    if (
+      triages.length !== ledger.rounds.length ||
+      triages.some((e: Evidence) => !ledger.rounds.includes(e.round))
+    ) {
+      fail();
+    }
+    let replay: ReviewLedger = { rounds: [], entries: [] };
+    for (const e of (triages as Evidence[]).sort((a, b) => a.round - b.round)) {
+      if (
+        !isRecord(e.result) ||
+        !Array.isArray(e.result.findings) ||
+        !Array.isArray(e.result.resolutions) ||
+        !text(e.result.ledgerSnapshot)
+      ) {
+        fail();
+      }
+      const entries = s.reviewLedger.entries.filter((entry) => entry.round === e.round);
+      const planRevision = e.result.ledgerPlanRevision;
+      const plan =
+        integer(planRevision) && planRevision > 0 ? s.plans[planRevision - 1] : undefined;
+      replay = advanceLedger(
+        replay,
+        e.round,
+        e.result.ledgerSnapshot,
+        entries.map((entry) => entry.original),
+        e.result.findings as Finding[],
+        e.result.resolutions as Resolution[],
+        !!plan && verifiedRound(s.evidence, e.round, e.revision, plan.verification),
+      );
+      if (e.round === s.round && e.result.ledgerSnapshot !== s.candidateSnapshot) {
+        fail();
+      }
+      for (const entry of entries) {
+        const [role] = entry.original.id.split(":");
+        if (["quality", "security", "ponytail"].includes(role!)) {
+          const review = s.evidence.find(
+            (item: Evidence) => item.round === e.round && item.role === role,
+          );
+          if (
+            !review ||
+            !isRecord(review.result) ||
+            !Array.isArray(review.result.findings) ||
+            !review.result.findings.some(
+              (f: unknown) =>
+                isRecord(f) && isDeepStrictEqual({ ...f, id: `${role}:${f.id}` }, entry.original),
+            )
+          ) {
+            fail();
+          }
+        } else if (entry.original.id === "test-failure") {
+          if (
+            !s.evidence.some(
+              (item: Evidence) =>
+                item.round === e.round &&
+                ((item.role === "tester" &&
+                  isRecord(item.result) &&
+                  item.result.passed === false) ||
+                  (item.role === "command" && isRecord(item.result) && item.result.code !== 0)),
+            ) ||
+            entry.original.evidence !== "Independent test gate failed" ||
+            entry.original.severity !== "must-fix" ||
+            !entry.original.blocking
+          ) {
+            fail();
+          }
+        } else if (entry.original.id === "docs-audit") {
+          if (
+            !s.evidence.some(
+              (item: Evidence) =>
+                item.round === e.round &&
+                item.role === "docs" &&
+                isRecord(item.result) &&
+                item.result.changes === true &&
+                item.result.summary === entry.original.evidence,
+            ) ||
+            entry.original.severity !== "must-fix" ||
+            !entry.original.blocking
+          ) {
+            fail();
+          }
+        } else {
+          fail();
+        }
+      }
+    }
+    if (!isDeepStrictEqual(replay, ledger)) {
       fail();
     }
   }

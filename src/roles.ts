@@ -16,9 +16,34 @@ const coverage = {
     "Only exact repository-relative changed paths fully reviewed; no descriptions or context paths.",
 };
 const command = object({ command: text, args: texts, purpose: text });
+const severity = { type: "string", enum: ["must-fix", "should-fix", "nice-to-have"] };
+const classification = { type: "string", enum: ["valid", "false-positive", "intentional"] };
 const finding = object(
-  { id: text, blocking: flag, evidence: text, confirmed: flag, reproduction: command },
-  ["id", "blocking", "evidence"],
+  {
+    id: text,
+    blocking: flag,
+    evidence: text,
+    severity,
+    path: text,
+    issue: text,
+    newEvidence: text,
+  },
+  ["id", "blocking", "evidence", "severity", "path", "issue"],
+);
+const decision = object(
+  {
+    id: text,
+    blocking: flag,
+    evidence: text,
+    confirmed: flag,
+    classification,
+    newEvidence: text,
+    identity: { type: "string", enum: ["distinct", "uncertain"] },
+    identityEvidence: text,
+    equivalent: object({ round: { type: "integer" }, id: text }),
+    reproduction: command,
+  },
+  ["id", "blocking", "evidence", "confirmed", "classification"],
 );
 const findings = { type: "array", items: finding, maxItems: 64 };
 type RoleDefinition = { agent: string; readOnly: boolean; schema: unknown; skill?: string };
@@ -71,7 +96,19 @@ export const roles = {
     skill: "factory-triage",
     readOnly: true,
     schema: object({
-      findings: { ...findings, maxItems: MAX_TRIAGE_FINDINGS },
+      findings: { type: "array", items: decision, maxItems: MAX_TRIAGE_FINDINGS },
+      resolutions: {
+        type: "array",
+        items: object(
+          {
+            round: { type: "integer" },
+            id: text,
+            status: { type: "string", enum: ["open", "fixed", "deferred"] },
+            evidence: text,
+          },
+          ["round", "id", "status"],
+        ),
+      },
       complete: flag,
       completionEvidence: text,
       commitSubject: text,
