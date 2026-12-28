@@ -17,7 +17,7 @@ export FACTORY_PROOF="$(mktemp -d "${TMPDIR:-/tmp}/factory-proof-XXXXXXXX")"
 "$FACTORY_SOURCE/.pi/skills/verify-pi-software-factory/verify.py" doctor "$FACTORY_SOURCE" "$FACTORY_PROOF"
 ```
 
-The helper starts Pi in RPC mode in its own empty Git repo with an initial commit, isolated HOME and agent directory, offline startup, no session, MCP, discovered extensions, or prompt templates. It explicitly loads `src/index.ts` and every skill in the package's declared Pi skill directories. Main declares no package skills; the factory agent-tasks-skills refactor declares four. There is no server or shared profile. `doctor: passed` means the real `factory` command and every declared package skill are loaded from this checkout; a no-model warning is expected. Each invocation starts and tears down its own instance, so concurrent invocations must use separate evidence directories. Never drive an instance you did not start.
+The helper starts Pi in RPC mode in its own empty Git repo with an initial commit, isolated HOME and agent directory, offline startup, no session, MCP, discovered extensions, or prompt templates. It explicitly loads `src/index.ts` and every skill in the package's declared Pi skill directories. The declared skills are discovered from the checkout’s package manifest. There is no server or shared profile. `doctor: passed` means the real `factory` command and every declared package skill are loaded from this checkout; a no-model warning is expected. Each invocation starts and tears down its own instance, so concurrent invocations must use separate evidence directories. Never drive an instance you did not start.
 
 ## Doctor
 
@@ -31,7 +31,7 @@ Read `features/README.md`, then the relevant feature. To prove the no-run status
 "$FACTORY_SOURCE/.pi/skills/verify-pi-software-factory/verify.py" status "$FACTORY_SOURCE" "$FACTORY_PROOF"
 ```
 
-The helper sends Pi's real RPC `prompt` with `/factory status`, checks the `No factory run` notification and handled response, and rechecks Git and factory state. It runs its own doctor first. A `status: passed` line is the assertion result; the complete action and response are in the evidence files. It does not cover a configured model, active run, local delivery or GitHub delivery.
+The helper sends Pi's real RPC `prompt` with `/factory status`, checks the `No factory run` notification and handled response, and rechecks Git and factory state. It runs its own doctor first. A `status: passed` line is the assertion result; the complete action and response are in the evidence files. For the no-run delivery refusal, run `"$FACTORY_SOURCE/.pi/skills/verify-pi-software-factory/verify.py" deliver-empty "$FACTORY_SOURCE" "$FACTORY_PROOF"`. It checks the exact `Error: No factory run` notification, handled response and unchanged state via real RPC. Neither mode covers a configured model, active run, local delivery or GitHub delivery.
 
 ## Evidence
 
@@ -43,4 +43,4 @@ The helper waits for Pi to exit and removes only its disposable repo and profile
 
 ## Helpers
 
-`verify.py doctor|status /absolute/factory/repo /absolute/evidence-dir` creates a fresh instance per invocation. RPC notifications, including errors, are protocol output; a successful RPC response alone is not proof of successful behavior. For features requiring an active run, see their map entries and use a separately authorized, isolated live environment rather than this offline helper.
+`verify.py doctor|status|deliver-empty /absolute/factory/repo /absolute/evidence-dir` creates a fresh instance per invocation. RPC notifications, including errors, are protocol output; a successful RPC response alone is not proof of successful behavior. For features requiring an active run, see their map entries and use a separately authorized, isolated live environment rather than this offline helper.

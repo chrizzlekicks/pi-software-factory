@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the no-model factory status journey against a disposable Git repository."""
+"""Run the no-model factory command journeys against a disposable Git repository."""
 import json
 import os
 from pathlib import Path
@@ -9,8 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-if len(sys.argv) != 4 or sys.argv[1] not in ("doctor", "status"):
-    sys.exit("usage: verify.py doctor|status /absolute/factory/repo /absolute/evidence-dir")
+if len(sys.argv) != 4 or sys.argv[1] not in ("doctor", "status", "deliver-empty"):
+    sys.exit("usage: verify.py doctor|status|deliver-empty /absolute/factory/repo /absolute/evidence-dir")
 mode, source, evidence = sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()
 if not (source / "src/index.ts").is_file() or not evidence.is_absolute():
     sys.exit("invalid factory source or evidence directory")
@@ -54,8 +54,9 @@ with tempfile.TemporaryDirectory(prefix="factory-verify-") as temp:
     for _, skill_file in skills:
         command.extend(["--skill", str(skill_file.parent)])
     requests = [{"id": "doctor", "type": "get_commands"}]
-    if mode == "status":
-        requests.append({"id": "status", "type": "prompt", "message": "/factory status"})
+    if mode in ("status", "deliver-empty"):
+        action = "status" if mode == "status" else "deliver"
+        requests.append({"id": mode, "type": "prompt", "message": f"/factory {action}"})
     (evidence / f"{mode}-request.jsonl").write_text("".join(json.dumps(r) + "\n" for r in requests))
     (evidence / f"{mode}-launch.json").write_text(json.dumps({"argv": command, "cwd": str(repo), "env": env}, indent=2) + "\n")
     try:
@@ -79,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="factory-verify-") as temp:
     for name, skill_file in skills:
         assert Path(commands["skill:" + name]["sourceInfo"]["path"]).resolve() == skill_file.resolve()
     assert before == after, "repository, refs, worktrees or factory files changed"
-    if mode == "status":
+    if mode in ("status", "deliver-empty"):
         assert any(r.get("method") == "notify" and r.get("message") == "Error: No factory run" for r in records)
-        assert any(r.get("id") == "status" and r.get("success") and r.get("data", {}).get("disposition") == "handled" for r in records)
+        assert any(r.get("id") == mode and r.get("type") == "response" and r.get("success") and r.get("data", {}).get("disposition") == "handled" for r in records)
     print(f"{mode}: passed; evidence: {evidence}")
