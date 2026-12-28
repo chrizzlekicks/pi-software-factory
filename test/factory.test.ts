@@ -28,7 +28,7 @@ import type { Run, Evidence } from "../src/state.ts";
 type CommandContext = { ui: { notify(message: string): void } };
 type CommandHandler = (args: string, ctx: CommandContext) => Promise<void>;
 type Command = { description: string; handler: CommandHandler };
-type EvidenceFinding = { id: string; blocking: boolean; evidence: string };
+type EvidenceFinding = { id: string; blocking: boolean; evidence: string; severity: string };
 
 function present<T>(value: T | null | undefined): T {
   assert.ok(value !== null && value !== undefined);
@@ -96,11 +96,56 @@ function fixture(t: TestContext, failures = 0) {
         return { passed: ++testRuns > failures, summary: "Tests", commands: plan.verification };
       }
       if (role === "triage") {
-        const match = /Consolidate these findings: ([\s\S]*?)\. Return EVERY original id exactly once/.exec(task);
+        const match =
+          /Consolidate these findings: ([\s\S]*?)\. Return EVERY original id exactly once/.exec(
+            task,
+          );
         assert.ok(match, "triage prompt must include findings and their output contract");
         const findings = JSON.parse(present(match[1])) as EvidenceFinding[];
+        const history =
+          /^Completed prior review decisions: (.*?)\. Independently assess current findings;/.exec(
+            task,
+          );
+        assert.ok(history, "triage prompt must include review history");
+        const { ledger } = JSON.parse(present(history[1])) as {
+          ledger: {
+            entries: {
+              round: number;
+              snapshot: string;
+              original: { id: string };
+              decision: { classification: string };
+              remediation: { status: string }[];
+            }[];
+          };
+        };
+        const verificationFailed = store.state?.evidence.some(
+          (e) =>
+            e.round === store.state?.round &&
+            ((e.role === "tester" && (e.result as { passed: boolean }).passed !== true) ||
+              (e.role === "command" && (e.result as { code: number }).code !== 0)),
+        );
         return {
-          findings: findings.map((f) => ({ ...f, confirmed: true })),
+          findings: findings.map((f) => ({
+            id: f.id,
+            blocking: f.blocking,
+            evidence: f.evidence,
+            confirmed: true,
+            classification: "valid",
+          })),
+          resolutions: ledger.entries
+            .filter(
+              (e) =>
+                e.decision.classification === "valid" && e.remediation.at(-1)?.status === "open",
+            )
+            .map((e) => ({
+              round: e.round,
+              id: e.original.id,
+              status:
+                verificationFailed || e.snapshot === store.state?.candidateSnapshot
+                  ? "open"
+                  : "fixed",
+              evidence: "Verified on the current candidate",
+            })),
           complete: true,
           completionEvidence: "Request assessed against changes and checks",
           commitSubject: "fix: update app",
@@ -1209,6 +1254,24 @@ test("pause after tester prevents approved commands and reviewers", async (t) =>
   );
 });
 
+test("a pause request cannot turn an actual verification error into a resumable pause", async (t) => {
+  const f = fixture(t);
+  await f.factory.plan("change", "local");
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      f.factory.pause();
+      return { passed: "invalid", summary: "invalid", commands: [] };
+    }
+    return run(...args);
+  };
+  await f.factory.drive();
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.equal(f.factory.state.paused, false);
+  assert.match(f.factory.state.error ?? "", /invalid tester/i);
+  await assert.rejects(f.factory.resume(), /quality gate/i);
+});
+
 test("cancellation during preflight prevents planner and worker execution", async (t) => {
   const f = fixture(t);
   f.factory.agents.preflight = async () => {
@@ -1506,7 +1569,9 @@ test("final review findings require exact triage and persisted findings", async 
       return {
         summary: "Review",
         coverage: ["app.txt"],
-        findings: [{ id: "suspect", blocking: true, evidence: "Suspected defect" }],
+        findings: [
+          { id: "suspect", blocking: true, severity: "must-fix", evidence: "Suspected defect" },
+        ],
       };
     }
     if (args[0] === "triage") {
@@ -1516,9 +1581,11 @@ test("final review findings require exact triage and persisted findings", async 
             id: "quality:suspect",
             blocking: true,
             confirmed: false,
+            classification: "false-positive",
             evidence: "Contradicted by source",
           },
         ],
+        resolutions: [],
         complete: true,
         completionEvidence: "Request complete",
         commitSubject: "fix: update app",
@@ -1786,16 +1853,11 @@ test("local confirmed review blocker exhausts repairs", async (t) => {
       return {
         summary: "Defect",
         coverage: ["app.txt"],
-        findings: [{ id: "defect", blocking: true, evidence: "app.txt" }],
+        findings: [{ id: "defect", blocking: true, severity: "must-fix", evidence: "app.txt" }],
       };
     }
     if (role === "triage") {
-      return {
-        findings: [{ id: "quality:defect", blocking: true, confirmed: true, evidence: "app.txt" }],
-        complete: true,
-        completionEvidence: "Request complete",
-        commitSubject: "fix: update app",
-      };
+      return run(role, task, cwd, identity, signal);
     }
     return run(role, task, cwd, identity, signal);
   };
@@ -1804,6 +1866,494 @@ test("local confirmed review blocker exhausts repairs", async (t) => {
   assert.equal(f.repairs(), 5);
   assert.equal(present(f.store.state).phase, "blocked");
   assert.equal(present(f.store.state).localReceipt, undefined);
+});
+
+test("review ledger keeps independent history, disputed recurrence and regression across rounds", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  const reviewerHistory: string[] = [];
+  let qualityRound = 0;
+  f.factory.agents.run = async (...args) => {
+    if (["quality", "security", "ponytail"].includes(args[0])) {
+      reviewerHistory.push(args[1].split(". Raise a rejected finding again")[0]!);
+    }
+    if (args[0] === "quality" && ++qualityRound <= 2) {
+      return {
+        summary: "Review",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: "regression",
+            blocking: true,
+            severity: "must-fix",
+            evidence: "app.txt: broken behavior",
+          },
+          {
+            id: "disputed",
+            blocking: false,
+            severity: "nice-to-have",
+            evidence: "app.txt: disputed behavior",
+            ...(qualityRound > 1
+              ? { newEvidence: "New call site demonstrates the disputed behavior" }
+              : {}),
+          },
+        ],
+      };
+    }
+    const result = await run(...args);
+    if (args[0] === "triage") {
+      const triage = result as {
+        findings: {
+          id: string;
+          confirmed: boolean;
+          classification: string;
+          evidence: string;
+        }[];
+      };
+      const disputed = triage.findings.find((finding) => finding.id === "quality:disputed");
+      if (disputed) {
+        disputed.confirmed = false;
+        disputed.classification = "intentional";
+        disputed.evidence = "Documented behavior is intentional";
+      }
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  const state = present(f.store.state);
+  assert.equal(state.phase, "completed", state.error);
+  assert.equal(f.repairs(), 2, "the reappearing blocker must trigger a second repair");
+  assert.equal(
+    new Set(reviewerHistory.slice(0, 3)).size,
+    1,
+    "reviewers in one round share only completed prior history",
+  );
+  assert.doesNotMatch(reviewerHistory[1]!, /broken behavior/);
+  assert.match(reviewerHistory[3]!, /Documented behavior is intentional/);
+  const ledger = present(state.reviewLedger);
+  const regressions = ledger.entries.filter((entry) => entry.original.id === "quality:regression");
+  assert.equal(regressions.length, 2, "a recurrence remains an independent observation");
+  assert.ok(regressions.every((entry) => entry.remediation.at(-1)?.status === "fixed"));
+  assert.ok(regressions.every((entry) => entry.remediation.at(-1)?.snapshot !== entry.snapshot));
+  assert.equal(
+    ledger.entries.filter((entry) => entry.original.id === "quality:disputed").length,
+    2,
+  );
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    assert.deepEqual(reopened.state?.reviewLedger, ledger);
+  } finally {
+    reopened.close();
+  }
+});
+
+test("ledger recovery rejects altered finding IDs and decision evidence", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let reviews = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality" && reviews++ === 0) {
+      return {
+        summary: "Review",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: "original",
+            blocking: true,
+            severity: "must-fix",
+            evidence: "app.txt: defect",
+          },
+        ],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  f.store.close();
+  const path = join(f.store.dir, "state.json");
+  const original = JSON.parse(readFileSync(path, "utf8"));
+  const badId = structuredClone(original);
+  badId.reviewLedger.entries[0].original.id = "quality:other";
+  badId.reviewLedger.entries[0].decision.id = "quality:other";
+  badId.evidence.find((e: Evidence) => e.role === "triage").result.findings[0].id = "quality:other";
+  badId.evidence.find(
+    (e: Evidence) => e.role === "triage" && e.round === 2,
+  ).result.resolutions[0].id = "quality:other";
+  writeFileSync(path, JSON.stringify(badId));
+  assert.throws(() => new Store(f.store.dir), /invalid/i);
+
+  const badDecision = structuredClone(original);
+  badDecision.reviewLedger.entries[0].decision.evidence = "altered decision";
+  writeFileSync(path, JSON.stringify(badDecision));
+  assert.throws(() => new Store(f.store.dir), /invalid/i);
+});
+
+test("malformed review and triage responses receive one corrective retry", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let reviews = 0;
+  let triages = 0;
+  const retries: string[] = [];
+  f.factory.agents.run = async (...args) => {
+    const result = await run(...args);
+    if (args[0] === "quality" && ++reviews === 1) {
+      return { ...(result as object), summary: null };
+    }
+    if (args[0] === "quality" && reviews === 2) {
+      retries.push(args[1]);
+    }
+    if (args[0] === "triage" && ++triages === 1) {
+      return { ...(result as object), complete: null };
+    }
+    if (args[0] === "triage" && triages === 2) {
+      retries.push(args[1]);
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(reviews, 2);
+  assert.equal(triages, 2);
+  assert.equal(f.repairs(), 0);
+  assert.ok(retries.every((task) => /malformed|invalid|correct/i.test(task)));
+  assert.equal(f.factory.state.evidence.filter((e) => e.role === "quality").length, 1);
+  assert.equal(f.factory.state.evidence.filter((e) => e.role === "triage").length, 1);
+});
+
+test("repeated malformed reviewer output and operational errors do not retry indefinitely", async (t) => {
+  for (const mode of ["malformed", "operational"] as const) {
+    const f = fixture(t);
+    const run = f.factory.agents.run.bind(f.factory.agents);
+    let reviews = 0;
+    f.factory.agents.run = async (...args) => {
+      if (args[0] === "quality") {
+        reviews++;
+        if (mode === "operational") {
+          throw new Error("Review service unavailable");
+        }
+        const result = await run(...args);
+        return { ...(result as object), summary: null };
+      }
+      return run(...args);
+    };
+    await f.factory.request("change app", "local");
+    assert.equal(f.factory.state.phase, "blocked");
+    assert.equal(reviews, mode === "malformed" ? 2 : 1);
+    assert.equal(f.factory.state.localReceipt, undefined);
+  }
+});
+
+test("repeated malformed triage fails closed after one retry", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let triages = 0;
+  f.factory.agents.run = async (...args) => {
+    const result = await run(...args);
+    if (args[0] === "triage") {
+      triages++;
+      return { ...(result as object), complete: null };
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.equal(triages, 2);
+  assert.equal(f.factory.state.localReceipt, undefined);
+});
+
+test("optional severities do not block even when a reviewer marks them blocking", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality") {
+      return {
+        summary: "Optional improvements",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: "should",
+            severity: "should-fix",
+            blocking: true,
+            evidence: "app.txt: improvement",
+          },
+          { id: "nice", severity: "nice-to-have", blocking: true, evidence: "app.txt: cleanup" },
+        ],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(f.repairs(), 0);
+  const entries = present(f.factory.state.reviewLedger).entries;
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every((entry) => entry.decision.blocking === false));
+});
+
+test("mandatory test and documentation gates override conflicting classifications", async (t) => {
+  const f = fixture(t, 1);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let docs = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "docs" && docs++ === 0) {
+      return { summary: "Documentation must change", changes: true };
+    }
+    const result = await run(...args);
+    if (args[0] === "triage") {
+      const triage = result as {
+        findings: { id: string; confirmed: boolean; blocking: boolean; classification: string }[];
+      };
+      for (const finding of triage.findings) {
+        if (["test-failure", "docs-audit"].includes(finding.id)) {
+          finding.confirmed = false;
+          finding.blocking = false;
+          finding.classification = "intentional";
+        }
+      }
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(f.repairs(), 1);
+  const decisions = present(f.factory.state.reviewLedger).entries.map((entry) => entry.decision);
+  for (const id of ["test-failure", "docs-audit"]) {
+    const decision = present(decisions.find((finding) => finding.id === id));
+    assert.equal(decision.classification, "valid");
+    assert.equal(decision.confirmed, true);
+    assert.equal(decision.blocking, true);
+  }
+});
+
+test("omitted resolutions carry forward and an unsupported fix stays open", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let reviews = 0;
+  let triages = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality" && reviews++ === 0) {
+      return {
+        summary: "One blocker and one optional improvement",
+        coverage: ["app.txt"],
+        findings: [
+          { id: "blocker", blocking: true, severity: "must-fix", evidence: "app.txt: broken" },
+          { id: "optional", blocking: false, severity: "should-fix", evidence: "app.txt: cleanup" },
+        ],
+      };
+    }
+    const result = await run(...args);
+    if (args[0] === "triage") {
+      triages++;
+      const triage = result as {
+        resolutions: { id: string; round: number; status: string; evidence: string }[];
+      };
+      if (triages === 2) {
+        triage.resolutions = [{ id: "quality:blocker", round: 1, status: "fixed", evidence: "" }];
+      } else if (triages === 3) {
+        triage.resolutions = triage.resolutions.filter(
+          (resolution) => resolution.id !== "quality:optional",
+        );
+      }
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(f.repairs(), 2, "unsupported fix must not clear the blocker");
+  const entries = present(f.factory.state.reviewLedger).entries;
+  assert.equal(
+    present(entries.find((entry) => entry.original.id === "quality:blocker")).remediation.at(-1)
+      ?.status,
+    "fixed",
+  );
+  assert.equal(
+    present(entries.find((entry) => entry.original.id === "quality:optional")).remediation.at(-1)
+      ?.status,
+    "open",
+  );
+});
+
+test("repair prompt separates current blockers from older open blockers", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  const repairInputs: {
+    findings: { id: string }[];
+    priorOpen: { round: number; original: { id: string } }[];
+  }[] = [];
+  let reviews = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality" && reviews++ < 2) {
+      return {
+        summary: "Defect",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: `blocker-${reviews}`,
+            blocking: true,
+            severity: "must-fix",
+            evidence: `app.txt: defect ${reviews}`,
+          },
+        ],
+      };
+    }
+    if (args[0] === "repair") {
+      repairInputs.push(
+        JSON.parse(
+          present(args[1].split("\n")[0]).replace("Repair only confirmed blocking findings: ", ""),
+        ),
+      );
+    }
+    const result = await run(...args);
+    if (args[0] === "triage" && reviews === 2) {
+      const triage = result as { resolutions: { status: string }[] };
+      present(triage.resolutions[0]).status = "open";
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(repairInputs.length, 2);
+  const first = present(repairInputs[0]);
+  const second = present(repairInputs[1]);
+  assert.deepEqual(
+    first.findings.map((finding) => finding.id),
+    ["quality:blocker-1"],
+  );
+  assert.deepEqual(first.priorOpen, []);
+  assert.deepEqual(
+    second.findings.map((finding) => finding.id),
+    ["quality:blocker-2"],
+  );
+  assert.deepEqual(
+    second.priorOpen.map((entry) => entry.original.id),
+    ["quality:blocker-1"],
+  );
+});
+
+test("ambiguous matching rejected findings remain separate without blocking delivery", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let round = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality") {
+      round++;
+      return {
+        summary: "Review",
+        coverage: ["app.txt"],
+        findings: [
+          ...(round === 1
+            ? [
+                {
+                  id: "blocker",
+                  blocking: true,
+                  severity: "must-fix",
+                  evidence: "app.txt: blocker",
+                },
+              ]
+            : []),
+          {
+            id: "rejected",
+            blocking: false,
+            severity: "nice-to-have",
+            evidence: "app.txt: disputed",
+          },
+        ],
+      };
+    }
+    const result = await run(...args);
+    if (args[0] === "triage") {
+      const triage = result as {
+        findings: { id: string; confirmed: boolean; classification: string; evidence: string }[];
+      };
+      const rejected = present(
+        triage.findings.find((finding) => finding.id === "quality:rejected"),
+      );
+      rejected.confirmed = false;
+      rejected.classification = "false-positive";
+      rejected.evidence = "The guard rules this out";
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(round, 2);
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  const entries = present(f.factory.state.reviewLedger).entries.filter(
+    (entry) => entry.original.id === "quality:rejected",
+  );
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every((entry) => entry.decision.classification === "false-positive"));
+});
+
+test("paused verification resumes with the previous completed review ledger", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let tests = 0;
+  let reviews = 0;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality" && reviews++ === 0) {
+      return {
+        summary: "Review",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: "blocker",
+            blocking: true,
+            severity: "must-fix",
+            evidence: "app.txt: broken behavior",
+          },
+        ],
+      };
+    }
+    const result = await run(...args);
+    if (args[0] === "tester" && ++tests === 2) {
+      f.factory.pause();
+    }
+    return result;
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.paused, true, f.factory.state.error);
+  const before = structuredClone(present(f.factory.state.reviewLedger));
+  assert.equal(before.entries.length, 1);
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    assert.deepEqual(reopened.state?.reviewLedger, before);
+    const factory = new Factory(reopened, new Git(f.repo), f.factory.agents, f.factory.delivery);
+    await factory.resume();
+    await factory.drive();
+    assert.equal(factory.state.phase, "completed", factory.state.error);
+    assert.equal(factory.state.reviewLedger?.entries[0]?.remediation.at(-1)?.status, "fixed");
+  } finally {
+    reopened.close();
+  }
+});
+
+test("nonblocking valid improvements do not trigger automatic repairs", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "quality") {
+      return {
+        summary: "Review",
+        coverage: ["app.txt"],
+        findings: [
+          {
+            id: "optional",
+            blocking: false,
+            severity: "nice-to-have",
+            evidence: "app.txt: optional cleanup",
+          },
+        ],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change app", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(f.repairs(), 0);
+  assert.equal(f.factory.state.reviewLedger?.entries[0]?.remediation.at(-1)?.status, "open");
 });
 
 test("local dirty review worktree cannot complete", async (t) => {
@@ -2280,6 +2830,7 @@ test("incomplete final triage triggers repair and reruns all gates before delive
       assert.equal(f.factory.state.localReceipt, undefined);
       return {
         findings: [],
+        resolutions: [],
         complete: false,
         completionEvidence: "Missing required behavior",
         commitSubject: "fix: update app",
@@ -2646,6 +3197,7 @@ test("triage accepts all reviewer findings plus documentation finding", async (t
         findings: Array.from({ length: 64 }, (_, i) => ({
           id: `f${i}`,
           blocking: false,
+          severity: "nice-to-have",
           evidence: "source",
         })),
       };
@@ -3018,6 +3570,7 @@ test("incomplete triage after five repairs delivers red draft", async (t) => {
     if (args[0] === "triage") {
       return {
         findings: [],
+        resolutions: [],
         complete: false,
         completionEvidence: "Missing behavior",
         commitSubject: "fix: update app",

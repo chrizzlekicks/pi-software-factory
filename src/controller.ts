@@ -3,6 +3,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Git, execute, validatePlan, validCommitSubject } from "./git.ts";
+import { advanceLedger, findingCandidates, ledgerBlocks, verifiedRound } from "./ledger.ts";
+import type { Resolution } from "./ledger.ts";
 import { preservesCandidate, reviewRoles } from "./roles.ts";
 import type { Role } from "./roles.ts";
 import { Store, validateRun, MAX_REVIEW_FINDINGS } from "./state.ts";
@@ -49,6 +51,10 @@ export interface Delivery {
   deliver(state: Run, report: string, boundary: () => void): Promise<NonNullable<Run["pr"]>>;
   reconcile?(state: Run, boundary: () => void, completed: boolean): Promise<NonNullable<Run["pr"]>>;
 }
+
+class StopRequested extends Error {}
+
+export class MalformedAgentResponse extends Error {}
 
 export class Factory {
   store: Store;
@@ -192,6 +198,7 @@ export class Factory {
         executions: [],
         evidence: [],
         findings: [],
+        reviewLedger: { rounds: [], entries: [] },
         updated: Date.now(),
       };
       this.state.active = { role: "worktree-create", requestId: randomUUID(), started: Date.now() };
@@ -418,7 +425,7 @@ export class Factory {
 
   private boundary() {
     if (this.cancelWanted || this.pauseWanted) {
-      throw new Error("Stop requested at safe boundary");
+      throw new StopRequested("Stop requested at safe boundary");
     }
   }
 
@@ -436,7 +443,21 @@ export class Factory {
     const revision = s.worktree ? this.git.head(s.worktree) : s.baseRevision;
     const readonly = preservesCandidate(role);
     const snapshot = readonly ? this.git.snapshot(s) : undefined;
-    const result = await this.agents.run(role, task, this.checkout(s), identity, this.abort.signal);
+    let result: unknown;
+    try {
+      result = await this.agents.run(role, task, this.checkout(s), identity, this.abort.signal);
+    } catch (error) {
+      if (error instanceof MalformedAgentResponse) {
+        if (readonly && this.git.snapshot(s) !== snapshot) {
+          throw new Error(`${role} changed the candidate; evidence invalid`, { cause: error });
+        }
+        this.git.unchanged(s, revision);
+        s.active = undefined;
+        this.abort = undefined;
+        this.save();
+      }
+      throw error;
+    }
     if (readonly && this.git.snapshot(s) !== snapshot) {
       throw new Error(`${role} changed the candidate; evidence invalid`);
     }
@@ -604,31 +625,66 @@ export class Factory {
       await previous;
       const focus = reviewFocus(role);
       let correction = "";
+      let malformedRetry = false;
       const review = async (): Promise<{
         summary: string;
         findings: Finding[];
         coverage: string[];
       }> => {
-        const r = (await this.agent(
-          role,
-          reviewTask(
-            s.worktree,
-            s.baseRevision,
-            focus,
-            material,
-            JSON.stringify(paths),
-            JSON.stringify(this.planValue),
-            JSON.stringify(s.planning?.unresolved ?? []),
-            correction,
-          ),
-        )) as { summary: string; findings: Finding[]; coverage: string[] };
+        let r: { summary: string; findings: Finding[]; coverage: string[] };
+        try {
+          r = (await this.agent(
+            role,
+            reviewTask(
+              s.worktree,
+              s.baseRevision,
+              focus,
+              material,
+              JSON.stringify(paths),
+              JSON.stringify(this.planValue),
+              JSON.stringify(s.planning?.unresolved ?? []),
+              correction,
+              JSON.stringify(s.reviewLedger),
+            ),
+          )) as typeof r;
+        } catch (error) {
+          if (!(error instanceof MalformedAgentResponse) || malformedRetry) {
+            throw error;
+          }
+          malformedRetry = true;
+          correction = "Your previous response was malformed. Return valid findings and summary.";
+          return review();
+        }
         this.git.unchanged(s, this.currentRevision(s));
         if (this.git.snapshot(s) !== s.candidateSnapshot) {
           throw new Error("Candidate changed during review; evidence invalid");
         }
-        validateFindings(r?.findings);
-        if (typeof r.summary !== "string") {
-          throw new Error(`Invalid ${role} review summary`);
+        try {
+          validateFindings(r?.findings);
+          if (
+            r.findings.some(
+              (f) =>
+                typeof f.severity !== "string" ||
+                !["must-fix", "should-fix", "nice-to-have"].includes(f.severity) ||
+                ((f.path !== undefined || f.issue !== undefined) &&
+                  (typeof f.path !== "string" ||
+                    !f.path.trim() ||
+                    typeof f.issue !== "string" ||
+                    !f.issue.trim())) ||
+                (f.newEvidence !== undefined &&
+                  (typeof f.newEvidence !== "string" || !f.newEvidence.trim())),
+            ) ||
+            typeof r.summary !== "string"
+          ) {
+            throw new Error("Invalid review response");
+          }
+        } catch (error) {
+          if (malformedRetry) {
+            throw error;
+          }
+          malformedRetry = true;
+          correction = "Your previous response was malformed. Return valid findings and summary.";
+          return review();
         }
         const diagnostic = reviewCoverage(role, paths, r.coverage);
         if (!diagnostic) {
@@ -657,6 +713,7 @@ export class Factory {
         blocking: true,
         confirmed: true,
         evidence: "Independent test gate failed",
+        severity: "must-fix",
       });
     }
     const evidence = s.evidence
@@ -679,56 +736,123 @@ export class Factory {
         }
         return { role: e.role, passed: result.passed, changes: result.changes };
       });
-    const result = (await this.agent(
-      "triage",
-      triageTask(
-        s.request,
-        JSON.stringify(this.planValue),
-        JSON.stringify(this.git.changed(s)),
-        join(this.store.dir, `review-${s.id}-${s.round}.md`),
-        JSON.stringify(evidence),
-        JSON.stringify(findings),
-        JSON.stringify(this.planValue.verification),
-      ),
-    )) as {
+    if (!s.reviewLedger || !s.candidateSnapshot) {
+      throw new Error("Missing review ledger or candidate snapshot");
+    }
+    let correction = "";
+    let result: {
       findings: Finding[];
+      resolutions: Resolution[];
       complete: boolean;
       completionEvidence: string;
       commitSubject: string;
     };
-    this.git.unchanged(s, this.currentRevision(s));
-    if (!validCommitSubject(result?.commitSubject)) {
-      throw new Error("Invalid final commit subject; gate remains closed");
+    for (let attempt = 0; ; attempt++) {
+      try {
+        result = (await this.agent(
+          "triage",
+          triageTask(
+            s.request,
+            JSON.stringify(this.planValue),
+            JSON.stringify(this.git.changed(s)),
+            join(this.store.dir, `review-${s.id}-${s.round}.md`),
+            JSON.stringify(evidence),
+            JSON.stringify(findings),
+            JSON.stringify(this.planValue.verification),
+            JSON.stringify({
+              ledger: s.reviewLedger,
+              candidates: findings.map((finding) => ({
+                id: finding.id,
+                matches: s.reviewLedger
+                  ? findingCandidates(s.reviewLedger, finding).map((entry) => ({
+                      round: entry.round,
+                      id: entry.original.id,
+                    }))
+                  : [],
+              })),
+            }),
+            correction,
+          ),
+        )) as typeof result;
+      } catch (error) {
+        if (!(error instanceof MalformedAgentResponse) || attempt) {
+          throw error;
+        }
+        correction = "Your previous response was malformed. Return a corrected complete response.";
+        continue;
+      }
+      this.git.unchanged(s, this.currentRevision(s));
+      try {
+        if (!validCommitSubject(result?.commitSubject)) {
+          throw new Error("Invalid final commit subject; gate remains closed");
+        }
+        validateTriage(result, findings);
+        for (const f of result.findings) {
+          const original = findings.find((x) => x.id === f.id);
+          if (!original) {
+            throw new Error("Triage finding has no original");
+          }
+          if (f.id === "test-failure" || f.id === "docs-audit") {
+            f.confirmed = true;
+            f.classification = "valid";
+          }
+          f.blocking = !!f.confirmed && original.severity === "must-fix";
+          if (
+            f.reproduction &&
+            !this.planValue.verification.some(
+              (candidate) =>
+                candidate.command === f.reproduction?.command &&
+                JSON.stringify(candidate.args) === JSON.stringify(f.reproduction?.args),
+            )
+          ) {
+            throw new Error("Reproduction command is outside the validated plan");
+          }
+        }
+        advanceLedger(
+          s.reviewLedger,
+          s.round,
+          s.candidateSnapshot,
+          findings,
+          result.findings,
+          result.resolutions,
+          verifiedRound(s.evidence, s.round, this.currentRevision(s), this.planValue.verification),
+        );
+        break;
+      } catch (error) {
+        if (attempt) {
+          throw error;
+        }
+        correction = `Your previous response was invalid: ${error instanceof Error ? error.message : "invalid response"}. Return a corrected complete response.`;
+      }
     }
-    validateTriage(result, findings);
-    await result.findings.reduce(async (previous, f) => {
-      await previous;
-      if (f.id === "test-failure" || f.id === "docs-audit") {
-        f.blocking = true;
-        f.confirmed = true;
-      }
-      const original = findings.find((x) => x.id === f.id);
-      if (!original) {
-        throw new Error("Triage finding has no original");
-      }
-      if (original.blocking && f.confirmed) {
-        f.blocking = true;
-      }
-      const reproduction = f.reproduction;
-      if (reproduction) {
+    for (const f of result.findings) {
+      if (f.reproduction) {
         const c = this.planValue.verification.find(
           (candidate) =>
-            candidate.command === reproduction.command &&
-            JSON.stringify(candidate.args) === JSON.stringify(reproduction.args),
+            candidate.command === f.reproduction?.command &&
+            JSON.stringify(candidate.args) === JSON.stringify(f.reproduction?.args),
         );
         if (!c) {
           throw new Error("Reproduction command is outside the validated plan");
         }
         this.evidence("reproduction", { id: f.id, result: await this.command(c) });
       }
-    }, Promise.resolve());
+    }
+    s.reviewLedger = advanceLedger(
+      s.reviewLedger,
+      s.round,
+      s.candidateSnapshot,
+      findings,
+      result.findings,
+      result.resolutions,
+      verifiedRound(s.evidence, s.round, this.currentRevision(s), this.planValue.verification),
+    );
     s.findings = [...result.findings];
-    this.evidence("triage", result);
+    this.evidence("triage", {
+      ...result,
+      ledgerSnapshot: s.candidateSnapshot,
+      ledgerPlanRevision: s.planRevision,
+    });
     if (!result.complete) {
       s.findings.push({
         id: "task-incomplete",
@@ -737,7 +861,7 @@ export class Factory {
         evidence: result.completionEvidence,
       });
     }
-    return !result.complete || s.findings.some((f) => f.confirmed && f.blocking);
+    return !result.complete || ledgerBlocks(s.reviewLedger);
   }
 
   private async planningStep() {
@@ -894,6 +1018,12 @@ export class Factory {
           s.step = "verify";
           this.save();
         } else if (s.step === "verify") {
+          if (!s.reviewLedger) {
+            if (s.evidence.some((e) => e.role === "triage")) {
+              throw new Error("Cannot safely migrate prior review decisions");
+            }
+            s.reviewLedger = { rounds: [], entries: [] };
+          }
           s.round++;
           s.candidateSnapshot = this.git.snapshot(s);
           this.save();
@@ -914,6 +1044,7 @@ export class Factory {
               blocking: true,
               confirmed: true,
               evidence: docs.summary,
+              severity: "must-fix",
             });
           }
           if (await this.triage(findings, passed)) {
@@ -939,7 +1070,21 @@ export class Factory {
           this.save("repairing");
           s.repairs++;
           this.save();
-          await this.mutation("repair", repairTask(JSON.stringify(s.findings)));
+          await this.mutation(
+            "repair",
+            repairTask(
+              JSON.stringify({
+                findings: s.findings.filter((f) => f.confirmed && f.blocking),
+                priorOpen: s.reviewLedger?.entries.filter(
+                  (e) =>
+                    e.round < s.round &&
+                    e.decision.confirmed &&
+                    e.decision.blocking &&
+                    e.remediation.at(-1)?.status === "open",
+                ),
+              }),
+            ),
+          );
           s.completedRepairs = (s.completedRepairs ?? 0) + 1;
           s.step = "verify";
           s.documented = false;
@@ -964,7 +1109,11 @@ export class Factory {
           const finalRevision = this.git.finalize(s, snapshot, subject);
           s.active = undefined;
           if (!finalRevision) {
-            if (!s.documented || s.findings.some((f) => f.blocking && f.confirmed)) {
+            if (
+              !s.documented ||
+              (s.reviewLedger && ledgerBlocks(s.reviewLedger)) ||
+              s.findings.some((f) => f.blocking && f.confirmed)
+            ) {
               s.error = "Verification failed and there are no changes to publish";
               this.save("blocked");
               return false;
@@ -979,7 +1128,10 @@ export class Factory {
             evidence.revision = finalRevision;
           }
           const revision = finalRevision;
-          const failed = !s.documented || s.findings.some((f) => f.blocking && f.confirmed);
+          const failed =
+            !s.documented ||
+            (s.reviewLedger && ledgerBlocks(s.reviewLedger)) ||
+            s.findings.some((f) => f.blocking && f.confirmed);
           if (failed) {
             s.verificationVerdict = {
               status: "failed",
@@ -1029,15 +1181,19 @@ export class Factory {
       const runSteps = (): Promise<void> => step().then((more) => (more ? runSteps() : undefined));
       await runSteps();
     } catch (e) {
-      s.error = `Stage ${s.phase}: ${String(e)}`;
-      if (this.cancelWanted) {
-        s.cancelled = true;
-        s.paused = true;
-      } else if (this.pauseWanted) {
+      if (e instanceof StopRequested && this.pauseWanted && !this.cancelWanted) {
         this.recordPause();
         this.pauseWanted = false;
+        this.save(s.deliveryIntent ? "blocked" : undefined);
+      } else {
+        s.error = `Stage ${s.phase}: ${String(e)}`;
+        if (this.cancelWanted) {
+          s.cancelled = true;
+          s.paused = true;
+        }
+        this.pauseWanted = false;
+        this.save("blocked");
       }
-      this.save("blocked");
       writeFileSync(join(this.store.dir, "report.md"), this.report(), { mode: 0o600 });
     } finally {
       this.running = false;

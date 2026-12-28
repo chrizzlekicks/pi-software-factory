@@ -54,6 +54,8 @@ function run(): Run {
     evidence,
     findings: [],
     reviewPaths: ["a"],
+    candidateSnapshot: "snapshot",
+    reviewLedger: { rounds: [1], entries: [] },
     documented: true,
   } as unknown as Run;
 }
@@ -99,7 +101,26 @@ test("red final gate requires five repairs and finalized verdict", () => {
     id: "test-failure",
     blocking: true,
     confirmed: true,
+    classification: "valid" as const,
     evidence: "Independent test gate failed",
+  };
+  s.reviewLedger = {
+    rounds: [1],
+    entries: [
+      {
+        round: 1,
+        snapshot: "snapshot",
+        original: {
+          id: finding.id,
+          blocking: true,
+          severity: "must-fix",
+          confirmed: true,
+          evidence: finding.evidence,
+        },
+        decision: finding,
+        remediation: [{ status: "open", snapshot: "snapshot", evidence: finding.evidence }],
+      },
+    ],
   };
   triage.result = { findings: [finding], complete: true, completionEvidence: "done" };
   s.findings = [finding];

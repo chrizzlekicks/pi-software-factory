@@ -15,6 +15,7 @@ import * as typeboxValue from "typebox/value";
 import { Value } from "typebox/value";
 
 import { loadSubagents, PiAgents, roles } from "../src/agents.ts";
+import { MalformedAgentResponse } from "../src/controller.ts";
 import { validatePlan } from "../src/git.ts";
 
 test("challenger uses the read-only oracle contract", () => {
@@ -171,6 +172,20 @@ test("delegation correlates all identity fields and accepts structured terminal 
   assert.ok(request && typeof request === "object" && "agent" in request);
   assert.equal(request.agent, "worker");
   assert.equal(f.disposed(), 1);
+});
+
+test("structured output failures are distinguishable from operational failures", async () => {
+  for (const status of ["structured_output_failed", "failed", "timed_out"] as const) {
+    const f = fixture();
+    f.events.on("request", () => {
+      queueMicrotask(() => f.events.emit("response", { ...id, status, error: "failure" }));
+    });
+    await assert.rejects(f.agents.run("quality", "review", "/tmp", id), (error: unknown) => {
+      assert.equal(error instanceof MalformedAgentResponse, status === "structured_output_failed");
+      return true;
+    });
+    assert.equal(f.disposed(), 1);
+  }
 });
 
 test("terminal failure rejects and cancellation waits for terminal response", async () => {

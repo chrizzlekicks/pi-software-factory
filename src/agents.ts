@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { MalformedAgentResponse } from "./controller.ts";
 import type { Agents } from "./controller.ts";
 import { getRole, rolePolicy, roles } from "./roles.ts";
 import type { Role } from "./roles.ts";
@@ -242,8 +243,16 @@ export class PiAgents implements Agents {
           if (!match(p)) {
             return;
           }
-          if (p.status !== "completed" || !isRecord(p.result) || p.result.kind !== "structured") {
+          if (p.status === "structured_output_failed") {
+            finish(
+              new MalformedAgentResponse(
+                `Agent ${role}: ${p.status}: ${p.error ?? "invalid structured result"}`,
+              ),
+            );
+          } else if (p.status !== "completed") {
             finish(new Error(`Agent ${role}: ${p.status}: ${p.error ?? "no structured result"}`));
+          } else if (!isRecord(p.result) || p.result.kind !== "structured") {
+            finish(new MalformedAgentResponse(`Agent ${role}: no structured result`));
           } else {
             this.progress(p);
             finish(undefined, p.result.value);
