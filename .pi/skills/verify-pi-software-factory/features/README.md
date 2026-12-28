@@ -5,4 +5,5 @@ The primary user surface is Pi's `/factory` command. Start with the skill's isol
 - [Status](status.md): `/factory` and `/factory status`.
 - [Start a task](start.md): `/factory <description>`.
 - [Pause, resume and cancel](controls.md): active-run controls.
-- [Deliver](delivery.md): retry or verify delivery.
+- [Quality gate and retries](quality-gate.md): active-run evidence, coverage retries and repair cycles (separately authorized live only).
+- [Deliver](delivery.md): offline no-run refusal; separately authorized retry or receipt verification.
