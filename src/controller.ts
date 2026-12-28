@@ -3,15 +3,9 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Git, execute, validatePlan, validCommitSubject } from "./git.ts";
-import { evidenceRoles, preservesCandidate, reviewRoles } from "./roles.ts";
+import { preservesCandidate, reviewRoles } from "./roles.ts";
 import type { Role } from "./roles.ts";
-import {
-  Store,
-  validateFinalFindings,
-  validateRun,
-  MAX_REVIEW_FINDINGS,
-  MAX_TRIAGE_FINDINGS,
-} from "./state.ts";
+import { Store, validateRun, MAX_REVIEW_FINDINGS } from "./state.ts";
 import type { Run, Phase, Plan, Finding, Command } from "./state.ts";
 import {
   planningTask,
@@ -28,6 +22,16 @@ import {
   coverageCorrection,
   scopeFeedback,
 } from "./tasks.ts";
+import {
+  isRecord,
+  validateFindings,
+  reviewCoverage,
+  validateReviewPaths,
+  evaluateFinalGate,
+  validateTesterEvidence,
+  validateDocsEvidence,
+  validateTriage,
+} from "./verification.ts";
 
 export interface Agents {
   preflight(cwd: string): Promise<void>;
@@ -572,14 +576,7 @@ export class Factory {
       testingTask(s.revision, JSON.stringify(this.planValue.verification)),
     )) as { passed: boolean; summary: string; commands: Command[] };
     this.git.unchanged(s, this.currentRevision(s));
-    if (
-      !result ||
-      typeof result.passed !== "boolean" ||
-      typeof result.summary !== "string" ||
-      !Array.isArray(result.commands)
-    ) {
-      throw new Error("Invalid tester evidence");
-    }
+    validateTesterEvidence(result);
     this.evidence("tester", result);
     let passed = result.passed;
     await this.planValue.verification.reduce(async (previous, c) => {
@@ -633,13 +630,10 @@ export class Factory {
         if (typeof r.summary !== "string") {
           throw new Error(`Invalid ${role} review summary`);
         }
-        const coverage = Array.isArray(r.coverage) ? r.coverage : [];
-        const missing = paths.filter((p) => !coverage.includes(p));
-        const invalid = coverage.filter((p, i) => !paths.includes(p) || coverage.indexOf(p) !== i);
-        if (Array.isArray(r.coverage) && !missing.length && !invalid.length) {
+        const diagnostic = reviewCoverage(role, paths, r.coverage);
+        if (!diagnostic) {
           return r;
         }
-        const diagnostic = `Incomplete ${role} review coverage: expected ${JSON.stringify(paths)}; missing ${JSON.stringify(missing)}; invalid or duplicate ${JSON.stringify(invalid)}${Array.isArray(r.coverage) ? "" : "; coverage is not an array"}`;
         if ((s.coverageRetries ?? 0) >= 5) {
           throw new Error(`${diagnostic}; five coverage retries exhausted`);
         }
@@ -706,18 +700,7 @@ export class Factory {
     if (!validCommitSubject(result?.commitSubject)) {
       throw new Error("Invalid final commit subject; gate remains closed");
     }
-    validateFindings(result?.findings, MAX_TRIAGE_FINDINGS);
-    if (
-      typeof result.complete !== "boolean" ||
-      typeof result.completionEvidence !== "string" ||
-      !result.completionEvidence.trim() ||
-      result.findings.length !== findings.length ||
-      new Set(result.findings.map((f) => f.id)).size !== findings.length ||
-      findings.some((f) => !result.findings.some((r) => r.id === f.id)) ||
-      result.findings.some((f) => typeof f.confirmed !== "boolean")
-    ) {
-      throw new Error("Incomplete triage; gate remains closed");
-    }
+    validateTriage(result, findings);
     await result.findings.reduce(async (previous, f) => {
       await previous;
       if (f.id === "test-failure" || f.id === "docs-audit") {
@@ -922,14 +905,7 @@ export class Factory {
             changes: boolean;
           };
           this.git.unchanged(s, this.currentRevision(s));
-          if (
-            !docs ||
-            typeof docs.summary !== "string" ||
-            typeof docs.changes !== "boolean" ||
-            (docs.changes && !docs.summary.trim())
-          ) {
-            throw new Error("Invalid documentation audit");
-          }
+          validateDocsEvidence(docs);
           this.evidence("docs", docs);
           s.documented = !docs.changes;
           if (docs.changes) {
@@ -1072,63 +1048,11 @@ export class Factory {
     const s = this.state;
     this.git.unchanged(s, this.currentRevision(s));
     const changed = this.git.changed(s);
-    if (
-      !s.reviewPaths ||
-      s.reviewPaths.length !== changed.length ||
-      changed.some((path) => !s.reviewPaths?.includes(path))
-    ) {
-      throw new Error("Review coverage does not match changed paths");
-    }
+    validateReviewPaths(s.reviewPaths, changed);
     if (!s.candidateSnapshot || (!finalized && this.git.snapshot(s) !== s.candidateSnapshot)) {
       throw new Error("Candidate changed since verification");
     }
-    const red =
-      s.delivery === "github" &&
-      s.redDeliveryPolicy === "draft-after-repairs" &&
-      (s.completedRepairs ?? 0) >= 5 &&
-      (!finalized ||
-        (s.verificationVerdict?.status === "failed" &&
-          s.verificationVerdict.revision === s.revision));
-    validateFinalFindings(s, red);
-    if (!red && (!s.documented || s.findings.some((f) => f.blocking && f.confirmed))) {
-      throw new Error("Final quality gate failed");
-    }
-    const current = s.evidence.filter((e) => e.revision === s.revision && e.round === s.round);
-    for (const role of evidenceRoles) {
-      if (!current.some((e) => e.role === role)) {
-        throw new Error("Missing final evidence: " + role);
-      }
-    }
-    const commands = current.filter((e) => e.role === "command");
-    if (
-      commands.length !== this.planValue.verification.length ||
-      commands.some(
-        (e, i) =>
-          !isRecord(e.result) ||
-          typeof e.result.code !== "number" ||
-          (!red && e.result.code !== 0) ||
-          JSON.stringify(e.result.command) !== JSON.stringify(this.planValue.verification[i]),
-      ) ||
-      !current.some(
-        (e) =>
-          e.role === "tester" &&
-          isRecord(e.result) &&
-          typeof e.result.passed === "boolean" &&
-          (red || e.result.passed === true),
-      )
-    ) {
-      throw new Error("Final verification did not pass");
-    }
-    for (const role of reviewRoles) {
-      const review = current.find((e) => e.role === role)?.result;
-      if (!isRecord(review)) {
-        throw new Error("Invalid final review");
-      }
-      validateFindings(review.findings);
-      if (typeof review.summary !== "string") {
-        throw new Error("Invalid final review");
-      }
-    }
+    evaluateFinalGate(s, () => this.planValue, finalized);
   }
 
   report() {
@@ -1149,27 +1073,4 @@ export class Factory {
     );
     return `# Factory outcome: ${s.phase === "blocked" && s.deliveryIntent ? "delivery failed" : s.phase}${s.noChanges ? " (already satisfied)" : ""}${s.cancelled ? " (cancelled)" : s.paused ? " (paused)" : ""}\n\n## Request\n${s.request}\n\n## Plan/task summary\n${plan?.summary ?? "Not yet planned"}\n\n## Assumptions and risks\n${plan?.risks.map((r) => `- ${r}`).join("\n") || "- None recorded"}\n\n## Checks\n${checks}. Repair rounds: ${s.repairs}/5.\nReviewer evidence absent: ${missingReviews.join(", ") || "none"}.\n\n## Issues\n${s.error ? `- ${s.error}\n` : ""}${findings}\n\n## Delivery\nBranch: ${s.branch}\nRevision (${s.deliveryIntent ? "final" : s.localReceipt || s.pr ? "delivered" : "current/base; not necessarily a final commit"}): ${s.revision ?? s.baseRevision}\nPR: ${s.pr?.url ?? "none"}\nWorktree: ${s.worktree ?? "not created"}\nOriginal checkout changes were excluded. Local artifacts: ${this.store.dir}\n`;
   }
-}
-
-function validateFindings(value: unknown, max = MAX_REVIEW_FINDINGS): asserts value is Finding[] {
-  if (
-    !Array.isArray(value) ||
-    value.length > max ||
-    value.some(
-      (f) =>
-        !f ||
-        typeof f.id !== "string" ||
-        !f.id.trim() ||
-        typeof f.blocking !== "boolean" ||
-        typeof f.evidence !== "string" ||
-        !f.evidence.trim(),
-    ) ||
-    new Set(value.map((f) => f.id)).size !== value.length
-  ) {
-    throw new Error("Invalid review findings");
-  }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object";
 }
