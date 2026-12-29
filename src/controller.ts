@@ -765,7 +765,7 @@ export class Factory {
         id: "test-failure",
         blocking: true,
         confirmed: true,
-        evidence: `Independent test gate failed${diagnosis ? `: ${diagnosis}` : ""}`,
+        evidence: "Independent test gate failed",
         severity: "must-fix",
       });
     }
