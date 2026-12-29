@@ -1167,6 +1167,78 @@ test("failed additional checks get a read-only diagnosis without new commands or
   assert.equal((present(firstCommands[1]).result as { code: number }).code, 1);
   assert.equal(s.plans.at(-1)?.verification.length, 2);
   assert.equal(f.repairs(), 5);
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    const persisted = present(reopened.state);
+    assert.equal(persisted.phase, "blocked");
+    const original = present(
+      persisted.reviewLedger?.entries.find((e) => e.original.id === "test-failure"),
+    );
+    assert.equal(original.original.evidence, "Independent test gate failed");
+    const tester = present(persisted.evidence.find((e) => e.role === "tester" && e.round === 1));
+    assert.equal((tester.result as { diagnosis: string }).diagnosis, "Smoke setup is missing");
+    const triage = present(persisted.evidence.find((e) => e.role === "triage" && e.round === 1));
+    assert.match(
+      present(
+        (triage.result as { findings: EvidenceFinding[] }).findings.find(
+          (finding) => finding.id === "test-failure",
+        ),
+      ).evidence,
+      /Smoke setup is missing/,
+    );
+  } finally {
+    reopened.close();
+  }
+});
+
+test("diagnosed additional-check failure survives repair and completed state reload", async (t) => {
+  const f = fixture(t);
+  const extra = {
+    command: process.execPath,
+    args: [
+      "-e",
+      "if (!require('fs').readFileSync('app.txt', 'utf8').startsWith('fixed')) { console.error('smoke broke'); process.exit(1); }",
+    ],
+    purpose: "Extra smoke",
+  };
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester" && args[1].includes("diagnose failed additional checks")) {
+      return { passed: true, summary: "Smoke setup is missing", commands: [] };
+    }
+    if (args[0] === "tester") {
+      return { passed: true, summary: "Extra smoke needed", commands: [extra] };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
+  assert.equal(f.repairs(), 1);
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    const persisted = present(reopened.state);
+    assert.equal(persisted.phase, "completed");
+    const entry = present(
+      persisted.reviewLedger?.entries.find((e) => e.original.id === "test-failure"),
+    );
+    assert.equal(entry.original.evidence, "Independent test gate failed");
+    assert.equal(entry.remediation.at(-1)?.status, "fixed");
+    const tester = present(persisted.evidence.find((e) => e.role === "tester" && e.round === 1));
+    assert.equal((tester.result as { diagnosis: string }).diagnosis, "Smoke setup is missing");
+    const triage = present(persisted.evidence.find((e) => e.role === "triage" && e.round === 1));
+    assert.match(
+      present(
+        (triage.result as { findings: EvidenceFinding[] }).findings.find(
+          (finding) => finding.id === "test-failure",
+        ),
+      ).evidence,
+      /Smoke setup is missing/,
+    );
+  } finally {
+    reopened.close();
+  }
 });
 
 test("candidate mutation during additional-check diagnosis blocks and preserves command evidence", async (t) => {
