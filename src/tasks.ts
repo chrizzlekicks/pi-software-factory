@@ -14,7 +14,10 @@ export const scopeRevisionTask = (
   `READ ONLY revise scope and verification for request ${request}. Existing plan: ${previous}. Changed paths: ${changed}. Requested revision: ${scopeChange}. Include every changed path; preserve or strengthen verification. Do not edit. Read and apply the assigned factory-planning skill.${feedback}`;
 
 export const testingTask = (revision: string | undefined, verification: string) =>
-  `Independently verify revision ${revision}. Run all validated commands: ${verification}. Include build, tests and black-box smoke tests as applicable. Do not edit tracked files/install dependencies or weaken tests. Return passed, summary, commands actually run. Missing verification is a failure.`;
+  `READ ONLY assess verification of revision ${revision}. These are controller-executed command results: ${verification}. Output may be truncated; full output is retained in command evidence. Do not execute commands, edit files or install dependencies. Inspect failures and identify gaps, including project-specific requirements, build, tests and black-box smoke tests as applicable. Return passed false if a failure or gap cannot be resolved by the additional commands you propose, with a summary explaining gaps and failures. Return commands as additional executable checks needed to close gaps, or an empty array; the controller validates and runs them and decides whether they pass. Never report command execution as your own.`;
+
+export const testingDiagnosisTask = (revision: string | undefined, verification: string) =>
+  `READ ONLY diagnose failed additional checks for revision ${revision}. These are controller-executed command results: ${verification}. Output may be truncated; full output is retained in command evidence. Inspect failures and describe likely causes for repair in summary. Do not execute commands, edit files, install dependencies, or propose new checks. Return commands as an empty array. Your passed value cannot override command failures.`;
 
 export const reviewTask = (
   worktree: string | undefined,

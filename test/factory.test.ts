@@ -1000,6 +1000,203 @@ test("approved command failure blocks delivery even if tester claims success", a
   assert.equal(f.repairs(), 5);
 });
 
+test("controller runs planned and tester-proposed checks once and supplies results", async (t) => {
+  const f = fixture(t);
+  const extra = {
+    command: process.execPath,
+    args: ["-e", "console.log('additional')"],
+    purpose: "Extra smoke",
+  };
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      assert.match(args[1], /controller-executed command results/);
+      assert.match(args[1], /"code":0/);
+      return {
+        passed: true,
+        summary: "Additional smoke needed",
+        commands: [f.plan.verification[0], extra, extra],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  const s = f.factory.state;
+  assert.equal(s.phase, "completed", s.error);
+  const commands = s.evidence.filter((e) => e.role === "command" && e.round === s.round);
+  assert.equal(commands.length, 2);
+  assert.deepEqual(s.plans.at(-1)?.verification, [f.plan.verification[0], extra]);
+  assert.ok(commands.every((e) => e.revision === s.revision));
+});
+
+test("tester receives bounded output excerpts while command evidence stays complete", async (t) => {
+  const f = fixture(t);
+  f.plan.verification = Array.from({ length: 3 }, (_, i) => ({
+    command: process.execPath,
+    args: ["-e", `process.stdout.write('\\n'.repeat(10000) + '${i}')`],
+    purpose: `Check ${i}`,
+  }));
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      assert.ok(args[1].length < 20_000, `tester prompt was ${args[1].length} characters`);
+      assert.equal((args[1].match(/"code":0/g) ?? []).length, 3);
+      assert.equal(
+        (args[1].match(/\[truncated; full output is in command evidence\]/g) ?? []).length,
+        3,
+      );
+      return { passed: true, summary: "Checked", commands: [] };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  const s = f.factory.state;
+  assert.equal(s.phase, "completed", s.error);
+  const commands = s.evidence.filter((e) => e.role === "command" && e.round === s.round);
+  assert.equal(commands.length, 3);
+  for (const [index, evidence] of commands.entries()) {
+    const result = evidence.result as { stdout: string; code: number };
+    assert.equal(result.code, 0);
+    assert.equal(result.stdout, "\n".repeat(10_000) + index);
+  }
+});
+
+test("invalid tester proposals fail before any additional command executes", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      return {
+        passed: true,
+        summary: "bad proposal",
+        commands: [{ command: "-invalid", args: [], purpose: "bad" }],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.match(f.factory.state.error ?? "", /Invalid verification command/);
+  assert.equal(f.factory.state.evidence.filter((e) => e.role === "command").length, 1);
+});
+
+test("combined verification plan limit is enforced before running proposals", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      return {
+        passed: true,
+        summary: "Too many checks",
+        commands: Array.from({ length: 16 }, (_, i) => ({
+          command: process.execPath,
+          args: ["-e", `console.log(${i})`],
+          purpose: "Extra",
+        })),
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.match(f.factory.state.error ?? "", /Invalid plan/);
+  assert.equal(f.factory.state.evidence.filter((e) => e.role === "command").length, 1);
+});
+
+test("failed additional command blocks delivery despite tester approval", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester") {
+      return {
+        passed: true,
+        summary: "Extra check",
+        commands: [
+          { command: process.execPath, args: ["-e", "process.exit(1)"], purpose: "Extra" },
+        ],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.equal(f.factory.state.localReceipt, undefined);
+  assert.equal(f.repairs(), 5);
+});
+
+test("failed additional checks get a read-only diagnosis without new commands or success override", async (t) => {
+  const f = fixture(t);
+  const extra = {
+    command: process.execPath,
+    args: ["-e", "console.error('smoke broke'); process.exit(1)"],
+    purpose: "Extra smoke",
+  };
+  const unexpected = {
+    command: process.execPath,
+    args: ["-e", "process.exit(0)"],
+    purpose: "Ignored",
+  };
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  let diagnoses = 0;
+  let repairPrompt = "";
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester" && args[1].includes("diagnose failed additional checks")) {
+      diagnoses++;
+      assert.match(args[1], /smoke broke/);
+      assert.match(args[1], /"code":1/);
+      assert.match(args[1], /Do not execute commands/);
+      return { passed: true, summary: "Smoke setup is missing", commands: [unexpected] };
+    }
+    if (args[0] === "tester") {
+      return { passed: true, summary: "Extra smoke needed", commands: [extra] };
+    }
+    if (args[0] === "repair") {
+      repairPrompt ||= args[1];
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  const s = f.factory.state;
+  assert.equal(s.phase, "blocked");
+  assert.equal(s.localReceipt, undefined);
+  assert.equal(diagnoses, 1);
+  assert.match(repairPrompt, /Smoke setup is missing/);
+  assert.equal(s.evidence.filter((e) => e.role === "tester" && e.round === 1).length, 1);
+  const firstCommands = s.evidence.filter((e) => e.role === "command" && e.round === 1);
+  assert.equal(firstCommands.length, 2);
+  assert.equal((present(firstCommands[1]).result as { code: number }).code, 1);
+  assert.equal(s.plans.at(-1)?.verification.length, 2);
+  assert.equal(f.repairs(), 5);
+});
+
+test("candidate mutation during additional-check diagnosis blocks and preserves command evidence", async (t) => {
+  const f = fixture(t);
+  const run = f.factory.agents.run.bind(f.factory.agents);
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "tester" && args[1].includes("diagnose failed additional checks")) {
+      writeFileSync(join(args[2], "app.txt"), "changed during diagnosis");
+      return { passed: true, summary: "ignored", commands: [] };
+    }
+    if (args[0] === "tester") {
+      return {
+        passed: true,
+        summary: "Extra smoke",
+        commands: [
+          { command: process.execPath, args: ["-e", "process.exit(1)"], purpose: "Extra" },
+        ],
+      };
+    }
+    return run(...args);
+  };
+  await f.factory.request("change", "local");
+  const s = f.factory.state;
+  assert.equal(s.phase, "blocked");
+  assert.match(s.error ?? "", /tester changed the candidate/);
+  assert.equal(s.evidence.filter((e) => e.role === "command").length, 2);
+  assert.equal(s.evidence.filter((e) => e.role === "tester").length, 0);
+  assert.equal(f.repairs(), 0);
+});
+
 test("documentation findings are repaired and all gates rerun", async (t) => {
   const f = fixture(t);
   f.plan.files.push("docs.txt");
@@ -1234,7 +1431,7 @@ test("invalid persisted gate fields fail closed without modifying the file", asy
   assert.equal(readFileSync(path, "utf8"), invalid);
 });
 
-test("pause after tester prevents approved commands and reviewers", async (t) => {
+test("pause after tester prevents reviewers after planned commands", async (t) => {
   const f = fixture(t);
   await f.factory.plan("change", "github");
   const run = f.factory.agents.run.bind(f.factory.agents);
@@ -1250,7 +1447,7 @@ test("pause after tester prevents approved commands and reviewers", async (t) =>
   assert.equal(f.calls.includes("quality"), false);
   assert.equal(
     present(f.store.state).evidence.some((e) => e.role === "command"),
-    false,
+    true,
   );
 });
 
