@@ -118,11 +118,12 @@ export class PiAgents implements Agents {
     }
     if (role === "planner") {
       const tools = result.contract.tools;
-      const required = ["subagent", "web_enable"];
-      const missing = required.filter((name) => !tools.effectiveAllowlist.includes(name));
-      if (missing.length || !tools.fanoutAuthorized || !tools.configuredExtensions.length) {
+      if (
+        !tools.effectiveAllowlist.some((tool: string) => tool === "read" || tool === "bash") &&
+        !(tools.fanoutAuthorized && tools.effectiveAllowlist.includes("subagent"))
+      ) {
         throw new Error(
-          `Architect requires nested delegation and a configured web provider; missing tools: ${missing.join(", ") || "none"}`,
+          "Architect requires read, bash, or authorized nested delegation for repository inspection",
         );
       }
     }

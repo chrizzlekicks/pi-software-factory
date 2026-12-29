@@ -328,6 +328,26 @@ test("delegation ignores malformed terminal events", async () => {
   await assert.rejects(f.agents.run("worker", "work", "/tmp", id), /no structured result/);
 });
 
+test("planner preflight requires direct inspection or authorized delegation", async () => {
+  const cases: [string[], boolean, boolean][] = [
+    [[], false, false],
+    [["read"], false, true],
+    [["bash"], false, true],
+    [["subagent"], true, true],
+    [["subagent"], false, false],
+    [[], true, false],
+  ];
+  await Promise.all(
+    cases.map(async ([effectiveAllowlist, fanoutAuthorized, usable]) => {
+      const f = fixture({ effectiveAllowlist, fanoutAuthorized, configuredExtensions: [] });
+      await assert.rejects(
+        f.agents.run("planner", "plan", "/tmp", id, AbortSignal.abort()),
+        usable ? /cancelled/i : /requires read, bash, or authorized nested delegation/,
+      );
+    }),
+  );
+});
+
 test("planner preflight accepts an unverified extension without proving web activation", async () => {
   const f = fixture({
     effectiveAllowlist: ["subagent", "web_enable"],
@@ -342,7 +362,10 @@ test("planner preflight accepts an unverified extension without proving web acti
 
 test("planner ceiling grants scout, researcher and web without changing reviewer policy", async () => {
   const f = fixture();
-  await assert.rejects(f.agents.run("planner", "plan", "/tmp", id), /Architect requires/);
+  await assert.rejects(
+    f.agents.run("planner", "plan", "/tmp", id, AbortSignal.abort()),
+    /cancelled/i,
+  );
   await assert.rejects(
     f.agents.run("quality", "review", "/tmp", id, AbortSignal.abort()),
     /cancelled/i,

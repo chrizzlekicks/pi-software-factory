@@ -126,8 +126,20 @@ test("red final gate requires five repairs and finalized verdict", () => {
   s.findings = [finding];
   assert.doesNotThrow(() => evaluateFinalGate(s, () => plan));
   assert.throws(() => evaluateFinalGate(s, () => plan, true), /Invalid final findings/);
+  s.verificationVerdict = { status: "failed", revision: "other", reason: "failed" };
+  assert.throws(() => evaluateFinalGate(s, () => plan, true), /Invalid final findings/);
   s.verificationVerdict = { status: "failed", revision: "rev", reason: "failed" };
   assert.doesNotThrow(() => evaluateFinalGate(s, () => plan, true));
+  s.repairs = 5;
   s.completedRepairs = 4;
   assert.throws(() => evaluateFinalGate(s, () => plan), /Invalid final findings/);
+  s.completedRepairs = 5;
+  for (const policy of [undefined, "block"] as const) {
+    if (policy === undefined) {
+      delete s.redDeliveryPolicy;
+    } else {
+      s.redDeliveryPolicy = policy;
+    }
+    assert.throws(() => evaluateFinalGate(s, () => plan, true), /Invalid final findings/);
+  }
 });

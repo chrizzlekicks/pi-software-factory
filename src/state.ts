@@ -93,7 +93,7 @@ export type Run = {
   branch: string;
   worktree?: string;
   delivery?: "github" | "local";
-  redDeliveryPolicy?: "draft-after-repairs";
+  redDeliveryPolicy?: "block" | "draft-after-repairs";
   target?: { repo: string; base: string; remote: string; baseRevision?: string } | undefined;
   step: string;
   task: number;
@@ -303,6 +303,9 @@ function validateRunFields(s: unknown): asserts s is Run {
   }
   if (
     (s.delivery !== "github" && s.delivery !== "local" && s.delivery !== undefined) ||
+    (s.redDeliveryPolicy !== undefined &&
+      s.redDeliveryPolicy !== "block" &&
+      s.redDeliveryPolicy !== "draft-after-repairs") ||
     (s.delivery === "local"
       ? s.target !== undefined
       : !isRecord(s.target) ||

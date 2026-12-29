@@ -57,7 +57,7 @@ export function registerFactoryCommands<C extends CommandContext>(
 
   pi.registerCommand("factory", {
     description:
-      "Autonomous software factory: <description>, status, pause, resume, deliver, cancel",
+      "Autonomous software factory: [--failed-draft] <description>, status, pause, resume, deliver, cancel",
     handler: (args, ctx) => {
       if (shuttingDown) {
         ctx.ui.notify("Factory is shutting down", "warning");
@@ -102,7 +102,15 @@ export function registerFactoryCommands<C extends CommandContext>(
                 ctx.ui.notify(f.report(), "info");
                 break;
               default:
-                start(f, ctx, f.request(args.trim()));
+                {
+                  const optIn = /^--failed-draft(?:\s|$)/.test(action);
+                  const request = optIn ? action.slice("--failed-draft".length).trim() : action;
+                  start(
+                    f,
+                    ctx,
+                    f.request(request, undefined, optIn ? "draft-after-repairs" : "block"),
+                  );
+                }
                 ctx.ui.notify("Factory run started.", "info");
             }
           } finally {

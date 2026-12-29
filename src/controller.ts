@@ -127,15 +127,26 @@ export class Factory {
     }
   }
 
-  async request(request: string, delivery?: "github" | "local") {
-    await this.plan(request, delivery);
+  async request(
+    request: string,
+    delivery?: "github" | "local",
+    redDeliveryPolicy: NonNullable<Run["redDeliveryPolicy"]> = "block",
+  ) {
+    await this.plan(request, delivery, redDeliveryPolicy);
     await this.drive();
   }
 
-  async plan(request: string, delivery?: "github" | "local") {
+  async plan(
+    request: string,
+    delivery?: "github" | "local",
+    redDeliveryPolicy: NonNullable<Run["redDeliveryPolicy"]> = "block",
+  ) {
     this.idle();
     if (!request.trim()) {
       throw new Error("A development request is required");
+    }
+    if (redDeliveryPolicy !== "block" && redDeliveryPolicy !== "draft-after-repairs") {
+      throw new Error("Invalid red delivery policy");
     }
     const old = this.store.state;
     if (this.store.legacy?.active || this.store.legacy?.deliveryIntent) {
@@ -204,7 +215,7 @@ export class Factory {
         plans: [],
         branch: "factory/" + id,
         delivery,
-        ...(delivery === "github" ? { redDeliveryPolicy: "draft-after-repairs" as const } : {}),
+        redDeliveryPolicy,
         target,
         step: "implement",
         task: 0,
@@ -355,6 +366,7 @@ export class Factory {
     s.pauseSnapshot = undefined;
     const mode = s.delivery;
     const target = JSON.stringify(s.target);
+    const redDeliveryPolicy = s.redDeliveryPolicy;
     this.running = true;
     try {
       if (!completed) {
@@ -364,7 +376,11 @@ export class Factory {
       const boundary = () => {
         this.boundary();
         verify();
-        if (s.delivery !== mode || JSON.stringify(s.target) !== target) {
+        if (
+          s.delivery !== mode ||
+          JSON.stringify(s.target) !== target ||
+          s.redDeliveryPolicy !== redDeliveryPolicy
+        ) {
           throw new Error("Delivery target changed");
         }
       };
@@ -1033,6 +1049,7 @@ export class Factory {
     }
     const delivery = s.delivery;
     const target = JSON.stringify(s.target);
+    const redDeliveryPolicy = s.redDeliveryPolicy;
     this.running = true;
     try {
       const step = async (): Promise<boolean> => {
@@ -1048,7 +1065,11 @@ export class Factory {
           this.save();
           return false;
         }
-        if (s.delivery !== delivery || JSON.stringify(s.target) !== target) {
+        if (
+          s.delivery !== delivery ||
+          JSON.stringify(s.target) !== target ||
+          s.redDeliveryPolicy !== redDeliveryPolicy
+        ) {
           throw new Error("Delivery selection changed during execution");
         }
         this.git.unchanged(s, this.currentRevision(s));
@@ -1197,7 +1218,11 @@ export class Factory {
           }
           s.deliveryIntent = revision;
           this.save();
-          if (s.delivery !== delivery || JSON.stringify(s.target) !== target) {
+          if (
+            s.delivery !== delivery ||
+            JSON.stringify(s.target) !== target ||
+            s.redDeliveryPolicy !== redDeliveryPolicy
+          ) {
             throw new Error("Delivery selection changed during execution");
           }
           if (s.delivery === "local") {
@@ -1210,7 +1235,11 @@ export class Factory {
           } else {
             s.pr = await this.delivery.deliver(s, this.report(), () => {
               this.boundary();
-              if (s.delivery !== delivery || JSON.stringify(s.target) !== target) {
+              if (
+                s.delivery !== delivery ||
+                JSON.stringify(s.target) !== target ||
+                s.redDeliveryPolicy !== redDeliveryPolicy
+              ) {
                 throw new Error("Delivery selection changed during execution");
               }
               this.git.unchanged(s, revision);
