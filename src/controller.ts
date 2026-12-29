@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { Git, execute, validatePlan, validCommitSubject } from "./git.ts";
+import { Git, execute, validateCommand, validatePlan, validCommitSubject } from "./git.ts";
 import { advanceLedger, findingCandidates, ledgerBlocks, verifiedRound } from "./ledger.ts";
 import type { Resolution } from "./ledger.ts";
 import { preservesCandidate, reviewRoles } from "./roles.ts";
@@ -14,6 +14,7 @@ import {
   mutationTask,
   scopeRevisionTask,
   testingTask,
+  testingDiagnosisTask,
   reviewTask,
   triageTask,
   planChallengeTask,
@@ -55,6 +56,23 @@ export interface Delivery {
 class StopRequested extends Error {}
 
 export class MalformedAgentResponse extends Error {}
+
+type CommandOutcome = { command: Command; code: number; stdout: string; stderr: string };
+
+function testerOutcomes(outcomes: CommandOutcome[]): string {
+  const excerpt = (output: string) =>
+    output.length <= 512
+      ? output
+      : `${output.slice(0, 256)}\n[truncated; full output is in command evidence]\n${output.slice(-256)}`;
+  return JSON.stringify(
+    outcomes.map(({ command, code, stdout, stderr }) => ({
+      command,
+      code,
+      stdout: excerpt(stdout),
+      stderr: excerpt(stderr),
+    })),
+  );
+}
 
 export class Factory {
   store: Store;
@@ -592,21 +610,56 @@ export class Factory {
     const s = this.state;
     this.save("testing");
     this.git.unchanged(s, this.currentRevision(s));
+    const outcomes: CommandOutcome[] = [];
+    for (const command of this.planValue.verification) {
+      outcomes.push({ command, ...(await this.command(command)) });
+    }
     const result = (await this.agent(
       "tester",
-      testingTask(s.revision, JSON.stringify(this.planValue.verification)),
+      testingTask(s.revision, testerOutcomes(outcomes)),
     )) as { passed: boolean; summary: string; commands: Command[] };
     this.git.unchanged(s, this.currentRevision(s));
     validateTesterEvidence(result);
-    this.evidence("tester", result);
-    let passed = result.passed;
-    await this.planValue.verification.reduce(async (previous, c) => {
-      await previous;
-      if ((await this.command(c)).code !== 0) {
-        passed = false;
+    result.commands.forEach(validateCommand);
+    const verification = [...this.planValue.verification];
+    const additional: Command[] = [];
+    for (const command of result.commands) {
+      if (
+        !verification.some(
+          (c) =>
+            c.command === command.command &&
+            JSON.stringify(c.args) === JSON.stringify(command.args),
+        )
+      ) {
+        verification.push(command);
+        additional.push(command);
       }
-    }, Promise.resolve());
-    return passed;
+    }
+    const plan = validatePlan({ ...this.planValue, verification });
+    if (additional.length) {
+      s.plans.push(plan);
+      s.planRevision++;
+      this.save();
+    }
+    const addedOutcomes: CommandOutcome[] = [];
+    for (const command of additional) {
+      addedOutcomes.push({ command, ...(await this.command(command)) });
+    }
+    let diagnosis = "";
+    if (addedOutcomes.some((outcome) => outcome.code !== 0)) {
+      const response = (await this.agent(
+        "tester",
+        testingDiagnosisTask(s.revision, testerOutcomes(addedOutcomes)),
+      )) as { passed: boolean; summary: string; commands: Command[] };
+      validateTesterEvidence(response);
+      diagnosis = response.summary.slice(0, 4000);
+    }
+    this.evidence("tester", { ...result, diagnosis });
+    return {
+      passed:
+        result.passed && [...outcomes, ...addedOutcomes].every((outcome) => outcome.code === 0),
+      diagnosis,
+    };
   }
 
   private async reviews() {
@@ -705,14 +758,14 @@ export class Factory {
     return findings;
   }
 
-  private async triage(findings: Finding[], testsPassed: boolean) {
+  private async triage(findings: Finding[], testsPassed: boolean, diagnosis: string) {
     const s = this.state;
     if (!testsPassed) {
       findings.push({
         id: "test-failure",
         blocking: true,
         confirmed: true,
-        evidence: "Independent test gate failed",
+        evidence: `Independent test gate failed${diagnosis ? `: ${diagnosis}` : ""}`,
         severity: "must-fix",
       });
     }
@@ -795,6 +848,9 @@ export class Factory {
           if (f.id === "test-failure" || f.id === "docs-audit") {
             f.confirmed = true;
             f.classification = "valid";
+            if (f.id === "test-failure" && diagnosis && !f.evidence.includes(diagnosis)) {
+              f.evidence += `\nTester diagnosis: ${diagnosis}`;
+            }
           }
           f.blocking = !!f.confirmed && original.severity === "must-fix";
           if (
@@ -1027,7 +1083,7 @@ export class Factory {
           s.round++;
           s.candidateSnapshot = this.git.snapshot(s);
           this.save();
-          const passed = await this.tests();
+          const tests = await this.tests();
           const findings = await this.reviews();
           this.save("documenting");
           const docs = (await this.agent("docs", documentationTask(s.request))) as {
@@ -1047,7 +1103,7 @@ export class Factory {
               severity: "must-fix",
             });
           }
-          if (await this.triage(findings, passed)) {
+          if (await this.triage(findings, tests.passed, tests.diagnosis)) {
             if (s.repairs >= 5) {
               if (
                 s.delivery !== "github" ||

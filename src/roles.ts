@@ -81,7 +81,7 @@ export const roles = {
   repair: worker,
   tester: {
     agent: "test-runner",
-    readOnly: false,
+    readOnly: true,
     schema: object({ passed: flag, summary: text, commands: { type: "array", items: command } }),
   },
   quality: review,
@@ -148,9 +148,7 @@ export function rolePolicy(role: Role) {
           ]
         : r.readOnly
           ? ["read", "grep", "find", "ls"]
-          : role === "tester"
-            ? ["read", "bash"]
-            : ["read", "grep", "find", "ls", "bash", "edit", "write"],
+          : ["read", "grep", "find", "ls", "bash", "edit", "write"],
     denyExtensions: role !== "planner",
   };
 }

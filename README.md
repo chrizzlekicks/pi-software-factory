@@ -50,6 +50,8 @@ For offline tests, live-smoke setup, and validation details, see the [Docker tes
 
 When a scope revision removes an existing verification command, the planner receives the missing commands and may retry up to two times. Other validation failures stop the run; exhausted retries block it without accepting the revision.
 
+The controller executes planned verification commands and supplies bounded output excerpts and exit codes to a read-only tester, which assesses failures and gaps including project-specific and black-box smoke checks. Full command output remains in evidence. The tester may propose additional commands; the controller validates the combined plan before running new commands and records their results against the same candidate and round. If an additional command fails, the tester diagnoses its results for repair without rerunning it. Command failures and unresolved tester concerns block verification.
+
 ## Planning challenge and recovery
 
 A read-only challenger reviews the plan. Explicit signoff with no findings permits implementation. Rejections trigger a guarded planner revision and another review, up to three reviews total; a third valid rejection permits implementation with unresolved findings passed to the worker and reviewers. Revisions cannot expand allowed paths or remove verification commands; semantic scope remains protected by instructions rather than mechanical enforcement.

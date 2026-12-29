@@ -17,7 +17,7 @@ test("role policies preserve ceilings and candidate classifications", () => {
       assert.deepEqual(policy.allowedTools, ["read", "grep", "find", "ls"]);
     }
   }
-  assert.deepEqual(rolePolicy("tester").allowedTools, ["read", "bash"]);
+  assert.deepEqual(rolePolicy("tester").allowedTools, ["read", "grep", "find", "ls"]);
   assert.equal(preservesCandidate("tester"), true);
   assert.equal(preservesCandidate("challenger"), false);
   assert.throws(() => getRole("toString" as Role), /Unknown factory role/);
