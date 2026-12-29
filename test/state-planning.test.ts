@@ -72,3 +72,10 @@ test("planning progress validates approval and exhaustion boundaries", () => {
     validateRun({ ...exhausted, planning: { next: "exhausted", reviews, unresolved: [] } }),
   );
 });
+
+test("red delivery policy validates the allowlist and legacy absence", () => {
+  for (const policy of [undefined, "block", "draft-after-repairs"]) {
+    assert.doesNotThrow(() => validateRun({ ...state(), redDeliveryPolicy: policy }));
+  }
+  assert.throws(() => validateRun({ ...state(), redDeliveryPolicy: "allow" }));
+});

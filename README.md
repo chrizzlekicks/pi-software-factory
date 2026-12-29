@@ -21,7 +21,7 @@ pi
 
 Explicit `-e` loading also requires separate skill configuration as described below.
 
-In Pi, submit a request with `/factory <description>`. Delivery is GitHub for github.com origins and local when there is no origin. Other origins are unsupported; GitHub delivery does not fall back on failure. The request launches planning and implementation without an approval step. The trusted planner may delegate inspection and retrieve web content; nested agents and loaded extensions can have side effects.
+In Pi, submit a request with `/factory <description>`. Delivery is GitHub for github.com origins and local when there is no origin. Other origins are unsupported; GitHub delivery does not fall back on failure. The request launches planning and implementation without an approval step. When configured and available, the trusted planner may delegate inspection and retrieve web content; nested agents and loaded extensions can have side effects.
 
 The factory creates an isolated worktree and `factory/...` branch from committed HEAD, excluding changes in the original checkout. It runs tests, three independent reviews, a documentation audit and completion triage, with up to five shared repair rounds. Passing changes receive one final commit with a validated Conventional Commits subject based on the verified changes; an already-satisfied request needs no commit. GitHub mode pushes a new branch and opens a draft PR against the repository default branch recorded at preflight. The PR can include local commits not present on that base; review its full diff. local mode does not push or create a PR. Worktrees are retained.
 
@@ -29,7 +29,7 @@ Each completed review round persists the reviewers' original findings separately
 
 Fresh independent reviewers and triage receive completed prior decisions, not each other's current-round reviews. A finding's affected path and stable issue description identify possible recurrences independently of its source and line number; exact normalized evidence also matches older observations. Matches are only candidates, so uncertain observations remain separate. A confirmed recurrence of a rejected finding needs new concrete evidence to reopen; a new review still checks for regressions, even after an earlier fix. Open findings carry forward unless triage changes their status. An unverified claimed fix remains open. Malformed reviewer or triage responses receive one corrective retry; unsafe persisted history fails closed and needs inspection.
 
-If quality gates still fail after five repairs, GitHub mode may deliver the finalized candidate as a draft PR with a failed verification verdict; it is not a passing result and needs human review. Local mode blocks instead. Delivery failures retain the finalized candidate for an explicit delivery-only retry; the retry must reconcile that exact revision and does not rerun verification or repair.
+By default, failed quality gates block delivery after five completed repairs. Opt in at request creation with `/factory --failed-draft <description>` to allow GitHub mode to deliver the finalized candidate as a draft PR with a failed verification verdict after five completed repairs; it is not a passing result and needs human review. Local mode always blocks. The selected policy persists across retries and recovery. Delivery failures retain the finalized candidate for an explicit delivery-only retry; the retry must reconcile that exact revision and does not rerun verification or repair.
 
 ## Controls and recovery
 
@@ -54,7 +54,7 @@ The controller executes planned verification commands and supplies bounded outpu
 
 ## Planning challenge and recovery
 
-A read-only challenger reviews the plan. Explicit signoff with no findings permits implementation. Rejections trigger a guarded planner revision and another review, up to three reviews total; a third valid rejection permits implementation with unresolved findings passed to the worker and reviewers. Revisions cannot expand allowed paths or remove verification commands; semantic scope remains protected by instructions rather than mechanical enforcement.
+A read-only challenger reviews the plan. Explicit signoff with no findings permits implementation. Rejections trigger a guarded planner revision and another review, up to three reviews total; a third valid rejection blocks implementation with unresolved findings retained. Revisions cannot expand allowed paths or remove verification commands; semantic scope remains protected by instructions rather than mechanical enforcement.
 
 Planning progress is persisted as optional `planning: { next, reviews, unresolved }`, where `next` is `review`, `revise`, `approved`, `exhausted`, or `blocked`, and each review records `planRevision`, `approved`, and `findings`. Completed boundaries resume without repeating a review. An uncertain active operation fails closed and requires inspection rather than assuming it completed safely. Legacy state without planning metadata is only recoverable when its plan history is unambiguous.
 

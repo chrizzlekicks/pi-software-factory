@@ -2184,7 +2184,11 @@ for (const delivery of ["local", "github"] as const) {
       }
       return result;
     };
-    await f.factory.request("change", delivery);
+    await f.factory.request(
+      "change",
+      delivery,
+      delivery === "github" ? "draft-after-repairs" : "block",
+    );
     const state = present(f.store.state);
     assert.equal(f.repairs(), 5);
     assert.equal(state.phase, delivery === "local" ? "blocked" : "completed", state.error);
@@ -3392,7 +3396,7 @@ else if(a[0]==='pr'&&a[1]==='view') console.log(fs.readFileSync(file,'utf8')); e
   f.factory.delivery.deliver = async () => {
     throw new Error("initial delivery interrupted");
   };
-  await f.factory.request("change", "github");
+  await f.factory.request("change", "github", "draft-after-repairs");
   f.factory.delivery = new PreflightDelivery(f.factory.git, f.store.dir);
   const s = f.factory.state,
     calls = [...f.calls];
@@ -3441,6 +3445,7 @@ else if(a[0]==='pr'&&a[1]==='view') console.log(fs.readFileSync(file,'utf8')); e
       f.factory.agents,
       new PreflightDelivery(new Git(f.repo), f.store.dir),
     );
+    assert.equal(factory.state.redDeliveryPolicy, "draft-after-repairs");
     const save = reopened.save.bind(reopened);
     let fail = true;
     reopened.save = () => {
@@ -3888,7 +3893,7 @@ test("red no-op blocks instead of reporting success", async (t) => {
     }
     return run(...args);
   };
-  await f.factory.request("change app", "github");
+  await f.factory.request("change app", "github", "draft-after-repairs");
   assert.equal(f.factory.state.phase, "blocked");
   assert.match(
     f.factory.state.error ?? "",
@@ -3913,9 +3918,25 @@ test("incomplete triage after five repairs delivers red draft", async (t) => {
     }
     return run(...args);
   };
-  await f.factory.request("change app", "github");
+  await f.factory.request("change app", "github", "draft-after-repairs");
   assert.equal(f.factory.state.phase, "completed", f.factory.state.error);
   assert.equal(f.repairs(), 5);
   assert.equal(f.factory.state.verificationVerdict?.status, "failed");
   assert.equal(f.factory.state.pr?.draft, true);
+});
+
+test("GitHub failed gates block by default after five repairs", async (t) => {
+  const f = fixture(t, 99);
+  await f.factory.request("change", "github");
+  assert.equal(f.factory.state.redDeliveryPolicy, "block");
+  assert.equal(f.factory.state.phase, "blocked");
+  assert.equal(f.factory.state.completedRepairs, 5);
+  assert.equal(f.factory.state.pr, undefined);
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    assert.equal(reopened.state?.redDeliveryPolicy, "block");
+  } finally {
+    reopened.close();
+  }
 });
