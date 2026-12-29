@@ -1868,6 +1868,72 @@ test("local confirmed review blocker exhausts repairs", async (t) => {
   assert.equal(present(f.store.state).localReceipt, undefined);
 });
 
+for (const delivery of ["local", "github"] as const) {
+  test(`${delivery} outcome reports carried open findings after empty reviews`, async (t) => {
+    const f = fixture(t);
+    const run = f.factory.agents.run.bind(f.factory.agents);
+    let qualityRound = 0;
+    let deliveryReport = "";
+    f.factory.delivery.deliver = async (state, report) => {
+      deliveryReport = report;
+      return {
+        url: "https://github.com/example/repo/pull/1",
+        head: present(state.revision),
+        draft: true,
+      };
+    };
+    f.factory.agents.run = async (...args) => {
+      if (args[0] === "quality") {
+        qualityRound++;
+        if (qualityRound === 2) {
+          assert.equal((f.factory.report().match(/Blocking: shared blocker/g) ?? []).length, 1);
+        }
+        if (qualityRound === 3) {
+          assert.equal((f.factory.report().match(/Blocking: shared blocker/g) ?? []).length, 2);
+        }
+        if (qualityRound <= 2) {
+          return {
+            summary: "Defects",
+            coverage: ["app.txt"],
+            findings: [
+              { id: "open", blocking: true, severity: "must-fix", evidence: "shared blocker" },
+              ...(qualityRound === 1
+                ? [{ id: "fixed", blocking: true, severity: "must-fix", evidence: "fixed blocker" }]
+                : []),
+            ],
+          };
+        }
+      }
+      const result = await run(...args);
+      if (args[0] === "triage") {
+        const triage = result as { resolutions: { id: string; status: string }[] };
+        for (const resolution of triage.resolutions) {
+          if (resolution.id === "quality:open") {
+            resolution.status = "open";
+          }
+        }
+      }
+      return result;
+    };
+    await f.factory.request("change", delivery);
+    const state = present(f.store.state);
+    assert.equal(f.repairs(), 5);
+    assert.equal(state.phase, delivery === "local" ? "blocked" : "completed", state.error);
+    assert.deepEqual(state.findings, []);
+    const report = readFileSync(join(f.store.dir, "report.md"), "utf8");
+    assert.equal((report.match(/Blocking: shared blocker/g) ?? []).length, 2);
+    assert.doesNotMatch(report, /Blocking: fixed blocker|## Issues\n- None/);
+    if (delivery === "github") {
+      assert.equal((deliveryReport.match(/Blocking: shared blocker/g) ?? []).length, 2);
+      assert.doesNotMatch(deliveryReport, /Blocking: fixed blocker|## Issues\n- None/);
+      assert.equal(state.verificationVerdict?.status, "failed");
+    } else {
+      assert.equal(state.localReceipt, undefined);
+      assert.equal(deliveryReport, "");
+    }
+  });
+}
+
 test("review ledger keeps independent history, disputed recurrence and regression across rounds", async (t) => {
   const f = fixture(t);
   const run = f.factory.agents.run.bind(f.factory.agents);

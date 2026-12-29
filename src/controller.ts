@@ -1214,8 +1214,20 @@ export class Factory {
   report() {
     const s = this.state;
     const plan = s.plans.at(-1);
+    const carriedFindings =
+      s.reviewLedger?.entries
+        .filter(
+          (entry) =>
+            !(
+              entry.round === s.reviewLedger?.rounds.at(-1) &&
+              s.findings.some((finding) => finding.id === entry.decision.id)
+            ) &&
+            entry.decision.classification === "valid" &&
+            entry.remediation.at(-1)?.status === "open",
+        )
+        .map((entry) => entry.decision) ?? [];
     const findings =
-      s.findings
+      [...s.findings, ...carriedFindings]
         .map(
           (f) =>
             `- ${f.confirmed === false ? "Rejected" : f.blocking ? "Blocking" : "Minor"}: ${f.evidence}`,
