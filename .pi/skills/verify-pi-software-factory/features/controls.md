@@ -24,3 +24,7 @@ Preconditions: an explicitly authorized, isolated live run as described in `star
 
 - Pause and cancel are requests, not proof the run already stopped. Wait for the report and inspect state.
 - Interrupted or uncertain operations can block resume; follow the README's recovery guidance, never blindly delete locks. No active run is seeded by the offline helper.
+
+## Offline refusal
+
+Run `"$FACTORY_SOURCE/.pi/skills/verify-pi-software-factory/verify.py" controls-empty "$FACTORY_SOURCE" "$FACTORY_PROOF"`. It checks the handled `/factory pause` response, exact `Error: No factory run` notification and unchanged recorded state. This refusal cannot demonstrate active pause, resume or cancel behavior.

@@ -119,13 +119,13 @@ export class Git {
     return this.git(["status", "--porcelain", "--untracked-files=all"], cwd) === "";
   }
 
-  create(s: Run) {
+  create(s: Run, expectedHead = s.baseRevision) {
     if (
       s.location !== "worktree" ||
       s.repo !== this.repo ||
       !/^[0-9a-f-]{36}$/.test(s.id) ||
       s.branch !== `factory/${s.id}` ||
-      this.head() !== s.baseRevision
+      this.head() !== expectedHead
     ) {
       throw new Error("Invalid factory worktree base");
     }

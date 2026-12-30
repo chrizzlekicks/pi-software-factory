@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import type { Factory } from "./controller.ts";
+import { parseIntake } from "./intake.ts";
 
 type CommandContext = { ui: Pick<ExtensionContext["ui"], "notify"> };
 
@@ -57,7 +58,7 @@ export function registerFactoryCommands<C extends CommandContext>(
 
   pi.registerCommand("factory", {
     description:
-      "Autonomous software factory: [--failed-draft] <description>, status, pause, resume, deliver, cancel",
+      "Autonomous software factory: [--failed-draft] [--start <revision>] [--base <branch>] <description or issue URL>, status, pause, resume, deliver, cancel",
     handler: (args, ctx) => {
       if (shuttingDown) {
         ctx.ui.notify("Factory is shutting down", "warning");
@@ -103,13 +104,13 @@ export function registerFactoryCommands<C extends CommandContext>(
                 break;
               default:
                 {
-                  const optIn = /^--failed-draft(?:\s|$)/.test(action);
-                  const request = optIn ? action.slice("--failed-draft".length).trim() : action;
-                  start(
-                    f,
-                    ctx,
-                    f.request(request, undefined, optIn ? "draft-after-repairs" : "block"),
-                  );
+                  const intake = parseIntake(args);
+                  const options = intake.options;
+                  const policyOrOptions =
+                    options.start === undefined && options.base === undefined
+                      ? (options.redDeliveryPolicy ?? "block")
+                      : options;
+                  start(f, ctx, f.request(intake.request, undefined, policyOrOptions));
                 }
                 ctx.ui.notify("Factory run started.", "info");
             }

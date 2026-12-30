@@ -3,6 +3,8 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { Git, execute, validateCommand, validatePlan, validCommitSubject } from "./git.ts";
+import { canonicalIssueUrl, retrieveIssue } from "./intake.ts";
+import type { IntakeOptions } from "./intake.ts";
 import { advanceLedger, findingCandidates, ledgerBlocks, verifiedRound } from "./ledger.ts";
 import type { Resolution } from "./ledger.ts";
 import { preservesCandidate, reviewRoles } from "./roles.ts";
@@ -48,7 +50,7 @@ export interface Agents {
 }
 
 export interface Delivery {
-  preflight(): Promise<Run["target"]>;
+  preflight(base?: string, startRevision?: string): Promise<Run["target"]>;
   deliver(state: Run, report: string, boundary: () => void): Promise<NonNullable<Run["pr"]>>;
   reconcile?(state: Run, boundary: () => void, completed: boolean): Promise<NonNullable<Run["pr"]>>;
 }
@@ -130,17 +132,19 @@ export class Factory {
   async request(
     request: string,
     delivery?: "github" | "local",
-    redDeliveryPolicy: NonNullable<Run["redDeliveryPolicy"]> = "block",
+    options: IntakeOptions | NonNullable<Run["redDeliveryPolicy"]> = {},
   ) {
-    await this.plan(request, delivery, redDeliveryPolicy);
+    await this.plan(request, delivery, options);
     await this.drive();
   }
 
   async plan(
     request: string,
     delivery?: "github" | "local",
-    redDeliveryPolicy: NonNullable<Run["redDeliveryPolicy"]> = "block",
+    intake: IntakeOptions | NonNullable<Run["redDeliveryPolicy"]> = {},
   ) {
+    const options = typeof intake === "string" ? { redDeliveryPolicy: intake } : intake;
+    const redDeliveryPolicy = options.redDeliveryPolicy ?? "block";
     this.idle();
     if (!request.trim()) {
       throw new Error("A development request is required");
@@ -173,13 +177,25 @@ export class Factory {
       }
       delivery = hasOrigin ? "github" : "local";
     }
-    const baseRevision = this.git.head();
+    if (delivery === "local" && options.base !== undefined) {
+      throw new Error("--base is only supported for GitHub delivery");
+    }
+    const originalHead = this.git.head();
+    const baseRevision =
+      options.start === undefined
+        ? originalHead
+        : this.git.git(["rev-parse", "--verify", "--end-of-options", `${options.start}^{commit}`]);
+    const sourceIssue = canonicalIssueUrl(request);
     const startingBranch =
       delivery === "github" ? this.git.git(["symbolic-ref", "--short", "HEAD"]) : undefined;
     this.pauseWanted = false;
     this.cancelWanted = false;
     this.running = true;
     try {
+      const issueData = sourceIssue ? await retrieveIssue(sourceIssue, this.git.repo) : undefined;
+      if (sourceIssue) {
+        request = `GitHub issue #${sourceIssue.split("/").at(-1)}`;
+      }
       if (delivery !== "github" && delivery !== "local") {
         throw new Error("Invalid delivery mode");
       }
@@ -189,13 +205,16 @@ export class Factory {
           this.git.git(["var", key]);
         }
       }
-      const target = delivery === "github" ? await this.delivery.preflight() : undefined;
+      const target =
+        delivery === "github"
+          ? await this.delivery.preflight(options.base, baseRevision)
+          : undefined;
       if (delivery === "github" && !target) {
         throw new Error("GitHub preflight did not provide a delivery target");
       }
       if (
         target &&
-        (this.git.head() !== baseRevision ||
+        (this.git.head() !== originalHead ||
           this.git.git(["symbolic-ref", "--short", "HEAD"]) !== startingBranch)
       ) {
         throw new Error("Starting branch changed before GitHub preflight");
@@ -208,6 +227,7 @@ export class Factory {
         location: "worktree",
         id,
         request,
+        ...(sourceIssue ? { sourceIssue } : {}),
         repo: this.git.repo,
         baseRevision,
         phase: "planning",
@@ -232,13 +252,13 @@ export class Factory {
       };
       this.state.active = { role: "worktree-create", requestId: randomUUID(), started: Date.now() };
       this.save();
-      this.state.worktree = this.git.create(this.state);
+      this.state.worktree = this.git.create(this.state, originalHead);
       this.state.revision = baseRevision;
       this.state.active = undefined;
       this.save();
       await this.agents.preflight(this.checkout(this.state));
       const snapshot = this.git.snapshot(this.state);
-      const plan = validatePlan(await this.agent("planner", planningTask(request)));
+      const plan = validatePlan(await this.agent("planner", planningTask(request, issueData)));
       this.boundary();
       if (this.git.snapshot(this.state) !== snapshot) {
         throw new Error("Planner changed worktree");
