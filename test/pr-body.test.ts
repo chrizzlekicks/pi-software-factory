@@ -91,8 +91,19 @@ test("prBody uses only regular committed templates and reports unresolved concer
     git("commit", "-qm", "final subject");
     const revision = git("rev-parse", "HEAD");
     writeFileSync(join(dir, "PULL_REQUEST_TEMPLATE.md"), "UNCOMMITTED SECRET");
-    const entry = (evidence: string, classification: string, status: string) => ({
-      decision: { evidence, classification },
+    const entry = (
+      evidence: string,
+      classification: string,
+      status: string,
+      severity = "must-fix",
+    ) => ({
+      original: { severity },
+      decision: {
+        evidence,
+        classification,
+        confirmed: classification === "valid",
+        blocking: severity === "must-fix",
+      },
       remediation: [{ status }],
     });
     const run = {
@@ -104,7 +115,9 @@ test("prBody uses only regular committed templates and reports unresolved concer
       reviewLedger: {
         entries: [
           entry("Synthetic blocker", "valid", "open"),
-          entry("Deferred concern", "valid", "deferred"),
+          entry("Deferred concern", "valid", "deferred", "nice-to-have"),
+          entry("Open optional concern", "valid", "open", "nice-to-have"),
+          entry("Open blocker", "valid", "open"),
           entry("Fixed concern", "valid", "fixed"),
           entry("Rejected concern", "false-positive", "open"),
         ],
@@ -115,7 +128,8 @@ test("prBody uses only regular committed templates and reports unresolved concer
     assert.match(body, /Committed template/);
     assert.match(body, /## Why\n\nPlan context/);
     assert.equal((body.match(/Synthetic blocker/g) ?? []).length, 1);
-    assert.match(body, /Deferred concern/);
+    assert.match(body, /Open blocker/);
+    assert.doesNotMatch(body, /Deferred concern|Open optional concern/);
     assert.doesNotMatch(body, /EXTERNAL SECRET|UNCOMMITTED SECRET|Fixed concern|Rejected concern/);
     git("rm", "-f", "PULL_REQUEST_TEMPLATE.md");
     git("commit", "-qm", "symlinks only");
@@ -156,6 +170,57 @@ test("prBody discovers templates without recursively listing unrelated large tre
     const revision = git(["commit-tree", finalTree, "-p", baseRevision], "final\n");
     const run = { repo: dir, baseRevision, revision, plans: [], findings: [] } as unknown as Run;
     assert.match(await prBody(run, "final subject"), /Large tree template/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prBody appends sections hidden in comments and fenced code", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pr-body-hidden-"));
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q");
+    git("config", "user.email", "test@example.com");
+    git("config", "user.name", "Test");
+    writeFileSync(join(dir, "file"), "base");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const baseRevision = git("rev-parse", "HEAD");
+    const template = "<!--\n## Summary\n-->\n\n```md\n## Testing\n```\n\n~~~md\n## Why\n~~~\n";
+    writeFileSync(join(dir, "pull_request_template.md"), template);
+    git("add", ".");
+    git("commit", "-qm", "template");
+    const revision = git("rev-parse", "HEAD");
+    const run = {
+      repo: dir,
+      baseRevision,
+      revision,
+      plans: [{ summary: "Context" }],
+      findings: [],
+    } as unknown as Run;
+    const body = await prBody(run, "Subject");
+    assert.ok(body.startsWith(template.trim()));
+    assert.match(body, /## Changes\n\nSubject/);
+    assert.match(body, /## Why\n\nContext/);
+    assert.match(body, /## Verification\n\nVerification status unavailable/);
+
+    for (const ending of ["## Summary <!-- heading", "```md\nunfinished", "~~~md\nunfinished"]) {
+      writeFileSync(join(dir, "pull_request_template.md"), `${ending}\n`);
+      git("add", ".");
+      git("commit", "-qm", "unclosed template");
+      run.revision = git("rev-parse", "HEAD");
+      const unclosed = await prBody(run, "Subject");
+      assert.match(unclosed, /^## Changes\n\nSubject/);
+      assert.ok(unclosed.indexOf("## Verification") < unclosed.indexOf(ending));
+    }
+
+    writeFileSync(join(dir, "pull_request_template.md"), "## Summary <!-- heading\n-->\n");
+    git("add", ".");
+    git("commit", "-qm", "closed heading comment");
+    run.revision = git("rev-parse", "HEAD");
+    const closed = await prBody(run, "Subject");
+    assert.match(closed, /## Summary <!-- heading\n-->\n\n## Changes\n\nSubject/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

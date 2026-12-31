@@ -41,7 +41,9 @@ export async function prBody(run: Run, subject: string): Promise<string> {
             .filter(
               (entry) =>
                 entry.decision.classification === "valid" &&
-                entry.remediation.at(-1)?.status !== "fixed",
+                entry.decision.confirmed &&
+                entry.decision.blocking &&
+                entry.remediation.at(-1)?.status === "open",
             )
             .map((entry) => entry.decision.evidence.trim()),
         ].filter(Boolean),
@@ -128,18 +130,59 @@ export async function prBody(run: Run, subject: string): Promise<string> {
     }
     return undefined;
   };
+  let inComment = false;
+  let fence: { marker: string; length: number } | undefined;
   const filled = template
-    .replace(/^(#{1,6})[ \t]+([^\n]+)$/gm, (heading, _marks: string, title: string) => {
-      const key = keyFor(title);
-      if (!key || used.has(key) || !sections[key]) {
-        return heading;
+    .split("\n")
+    .map((line) => {
+      if (fence) {
+        const closing = /^ {0,3}(`+|~+)[ \t]*\r?$/.exec(line);
+        if (closing && closing[1]![0] === fence.marker && closing[1]!.length >= fence.length) {
+          fence = undefined;
+        }
+        return line;
+      }
+      let visible = "";
+      let remaining = line;
+      while (remaining) {
+        if (inComment) {
+          const end = remaining.indexOf("-->");
+          if (end < 0) {
+            break;
+          }
+          inComment = false;
+          remaining = remaining.slice(end + 3);
+        } else {
+          const start = remaining.indexOf("<!--");
+          if (start < 0) {
+            visible += remaining;
+            break;
+          }
+          visible += remaining.slice(0, start);
+          inComment = true;
+          remaining = remaining.slice(start + 4);
+        }
+      }
+      const opening = /^ {0,3}(`{3,}|~{3,})/.exec(visible);
+      if (opening) {
+        fence = { marker: opening[1]![0]!, length: opening[1]!.length };
+        return line;
+      }
+      const heading = /^(#{1,6})[ \t]+([^\n]+)$/.exec(visible);
+      const key = heading && keyFor(heading[2]!);
+      if (!key || used.has(key) || !sections[key] || inComment) {
+        return line;
       }
       used.add(key);
-      return `${heading}\n\n${sections[key]}`;
+      return `${line}\n\n${sections[key]}`;
     })
+    .join("\n")
     .trim();
   const extra = Object.entries(sections)
     .filter(([key, value]) => value && !used.has(key))
     .map(([key, value]) => `## ${names[key]}\n\n${value}`);
-  return [filled, ...extra].filter(Boolean).join("\n\n") + "\n";
+  return (
+    (inComment || fence ? [...extra, filled] : [filled, ...extra]).filter(Boolean).join("\n\n") +
+    "\n"
+  );
 }
