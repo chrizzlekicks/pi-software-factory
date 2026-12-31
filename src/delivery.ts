@@ -1,7 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { Git, execute } from "./git.ts";
+import { Git, execute, validCommitSubject } from "./git.ts";
+import { prBody } from "./pr-body.ts";
 import type { Run } from "./state.ts";
 
 function githubRepo(remote: string) {
@@ -47,9 +48,15 @@ export class GitHubDelivery {
     }
   }
 
-  async preflight(): Promise<NonNullable<Run["target"]>> {
+  async preflight(
+    targetBase?: string,
+    startRevision?: string,
+  ): Promise<NonNullable<Run["target"]>> {
     const startingBranch = this.git.git(["symbolic-ref", "--short", "HEAD"]);
     const startingHead = this.git.head();
+    if (startRevision !== undefined && !/^[0-9a-f]{40}$/i.test(startRevision)) {
+      throw new Error("Invalid starting revision");
+    }
     await this.gh(["auth", "status", "--hostname", "github.com"]);
     const remote = this.git.git(["remote", "get-url", "origin"]);
     const repo = githubRepo(remote);
@@ -73,12 +80,37 @@ export class GitHubDelivery {
     ) {
       throw new Error("Repository is not writable or has no default branch");
     }
-    const base = info.defaultBranchRef.name;
+    const base = targetBase ?? info.defaultBranchRef.name;
+    if (typeof base !== "string" || base.startsWith("-")) {
+      throw new Error("Invalid target branch");
+    }
+    try {
+      this.git.git(["check-ref-format", "--branch", base]);
+    } catch {
+      throw new Error("Invalid target branch");
+    }
     const remoteHead = JSON.parse(
       await this.gh(["api", `repos/${repo}/branches/${encodeURIComponent(base)}`]),
     ).commit?.sha;
     if (typeof remoteHead !== "string" || !/^[0-9a-f]{40}$/i.test(remoteHead)) {
-      throw new Error("GitHub default branch has no valid revision");
+      throw new Error("GitHub target branch has no valid revision");
+    }
+    try {
+      try {
+        this.git.git(["cat-file", "-e", `${remoteHead}^{commit}`]);
+      } catch {
+        this.git.git([
+          "fetch",
+          "--no-tags",
+          "--no-write-fetch-head",
+          "--",
+          remote,
+          `refs/heads/${base}`,
+        ]);
+      }
+      this.git.git(["merge-base", "--is-ancestor", startRevision ?? startingHead, remoteHead]);
+    } catch {
+      throw new Error("Starting commit is not an ancestor of the target branch tip");
     }
     await this.rules(repo, "factory/preflight");
     if (
@@ -115,7 +147,7 @@ export class GitHubDelivery {
     if (!revision || !target || !worktree || !plan) {
       throw new Error("Missing GitHub delivery state");
     }
-    const verification = verificationText(s);
+    verificationText(s);
     this.git.unchanged(s, revision);
     if (
       this.git.git(["remote", "get-url", "origin"], worktree) !== target.remote ||
@@ -149,13 +181,28 @@ export class GitHubDelivery {
       ) {
         throw new Error("Repository is not writable or target changed");
       }
+    }
+    const checkBase = async () => {
       const base = JSON.parse(
         await this.gh(["api", `repos/${target.repo}/branches/${encodeURIComponent(target.base)}`]),
       );
-      if (base.commit?.sha !== (target.baseRevision ?? s.baseRevision)) {
+      const baseRevision = target.baseRevision ?? s.baseRevision;
+      if (base.commit?.sha !== baseRevision) {
         throw new Error("Remote base moved since preflight");
       }
-    }
+      try {
+        this.git.git(["merge-base", "--is-ancestor", s.baseRevision, baseRevision], worktree);
+        if (
+          this.git.git(["rev-list", "--parents", "-n", "1", revision], worktree) !==
+          `${revision} ${s.baseRevision}`
+        ) {
+          throw new Error("Unexpected final commit ancestry");
+        }
+      } catch {
+        throw new Error("Delivery would include unintended commits");
+      }
+    };
+    await checkBase();
     await this.rules(target.repo, s.branch);
     const existing = JSON.parse(
       await this.gh([
@@ -226,6 +273,7 @@ export class GitHubDelivery {
       throw new Error("Saved delivery receipt no longer has a matching remote PR");
     }
     if (!ref) {
+      await checkBase();
       boundary();
       const push = await execute(
         "git",
@@ -246,12 +294,13 @@ export class GitHubDelivery {
     }
     this.git.unchanged(s, revision);
     const body = join(this.artifacts, "pr-body.md");
-    // Execution logs can contain credentials; never publish raw agent/command output.
-    writeFileSync(
-      body,
-      `## Request\n${s.request}\n\n## Verification\n${verification}\n\nExecution report remains in local factory artifacts. Human review required; this is a draft.\n`,
-      { mode: 0o600 },
-    );
+    const title = this.git.git(["log", "-1", "--format=%s", revision], worktree);
+    if (!validCommitSubject(title)) {
+      throw new Error("Invalid final commit subject");
+    }
+    writeFileSync(body, await prBody(s, title), { mode: 0o600 });
+    this.git.unchanged(s, revision);
+    await checkBase();
     boundary();
     const url = await this.gh([
       "pr",
@@ -264,7 +313,7 @@ export class GitHubDelivery {
       s.branch,
       "--draft",
       "--title",
-      this.git.git(["log", "-1", "--format=%s", revision], worktree),
+      title,
       "--body-file",
       body,
     ]);

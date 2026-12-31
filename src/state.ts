@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { validatePlan, validateCommand } from "./git.ts";
+import { canonicalIssueUrl } from "./intake.ts";
 import { advanceLedger, ledgerBlocks, validateLedger, verifiedRound } from "./ledger.ts";
 import type { ReviewLedger, Severity, Classification, Resolution } from "./ledger.ts";
 
@@ -79,6 +80,7 @@ export type Run = {
   version: 1 | 2;
   id: string;
   request: string;
+  sourceIssue?: string;
   repo: string;
   baseRevision: string;
   phase: Phase;
@@ -274,6 +276,8 @@ function validateRunFields(s: unknown): asserts s is Run {
     !text(s.id) ||
     !/^[0-9a-f-]{36}$/.test(s.id) ||
     !text(s.request) ||
+    (s.sourceIssue !== undefined &&
+      (typeof s.sourceIssue !== "string" || canonicalIssueUrl(s.sourceIssue) !== s.sourceIssue)) ||
     !text(s.repo) ||
     !text(s.baseRevision) ||
     s.branch !== "factory/" + s.id ||

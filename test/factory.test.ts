@@ -771,6 +771,67 @@ test("planning uses an isolated worktree and leaves a dirty original checkout un
   assert.equal(git(f.repo, "branch", "--show-current"), "main");
 });
 
+test("command --start builds from an older revision without changing the original checkout", async (t) => {
+  const { registerFactoryCommands } = await import("../src/commands.ts");
+  const f = fixture(t);
+  const base = git(f.repo, "rev-parse", "HEAD");
+  writeFileSync(join(f.repo, "unrelated.txt"), "local commit");
+  git(f.repo, "add", "unrelated.txt");
+  git(f.repo, "commit", "-m", "unrelated local commit");
+  const originalHead = git(f.repo, "rev-parse", "HEAD");
+  writeFileSync(join(f.repo, "app.txt"), "local dirty change");
+  const originalStatus = git(f.repo, "status", "--porcelain");
+  let plannerCwd = "";
+  const run = f.factory.agents.run;
+  f.factory.agents.run = async (...args) => {
+    if (args[0] === "planner") {
+      plannerCwd = args[2];
+      assert.equal(git(plannerCwd, "rev-parse", "HEAD"), base);
+      assert.equal(readFileSync(join(plannerCwd, "app.txt"), "utf8"), "old");
+      assert.equal(existsSync(join(plannerCwd, "unrelated.txt")), false);
+    }
+    return run(...args);
+  };
+  let handler!: CommandHandler;
+  const notices: string[] = [];
+  registerFactoryCommands(
+    {
+      registerCommand(_name: string, command: Command) {
+        handler = command.handler;
+      },
+      on() {},
+    },
+    async () => f.factory,
+    () => {},
+  );
+  await handler(`--start ${base} change app`, {
+    ui: { notify: (message) => notices.push(message) },
+  });
+  await waitFor(() => notices.some((message) => message.includes("outcome:")));
+  const state = present(f.store.state);
+  assert.equal(state.phase, "completed", state.error);
+  assert.equal(state.baseRevision, base);
+  const worktree = present(state.worktree);
+  assert.notEqual(worktree, f.repo);
+  assert.equal(plannerCwd, worktree);
+  assert.equal(
+    git(worktree, "rev-list", "--parents", "-n", "1", "HEAD"),
+    `${state.revision} ${base}`,
+  );
+  assert.equal(existsSync(join(worktree, "unrelated.txt")), false);
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), originalHead);
+  assert.equal(git(f.repo, "branch", "--show-current"), "main");
+  assert.equal(git(f.repo, "status", "--porcelain"), originalStatus);
+  assert.equal(readFileSync(join(f.repo, "app.txt"), "utf8"), "local dirty change");
+  f.store.close();
+  const reopened = new Store(f.store.dir);
+  try {
+    assert.equal(reopened.state?.baseRevision, base);
+  } finally {
+    reopened.close();
+  }
+});
+
 test("worktree snapshot excludes ignored files and does not follow untracked symlinks", async (t) => {
   const f = fixture(t);
   await f.factory.plan("change app", "local");
@@ -818,7 +879,7 @@ test("GitHub preflight records the default base independently of the local start
   git(f.repo, "switch", "-c", "feature/base");
   git(f.repo, "remote", "add", "origin", "https://github.com/example/repo.git");
   const delivery = new PreflightDelivery(new Git(f.repo), f.store.dir);
-  const remoteHead = "0".repeat(40);
+  const remoteHead = git(f.repo, "rev-parse", "HEAD");
   const calls: string[][] = [];
   Object.defineProperty(delivery, "gh", {
     value: async (args: string[]) => {
@@ -844,13 +905,74 @@ test("GitHub preflight records the default base independently of the local start
   assert.ok(!calls.some((args) => args[1]?.includes("feature%2Fbase")));
 });
 
+test("GitHub preflight validates explicit and default target ancestry", async (t) => {
+  const f = fixture(t);
+  git(f.repo, "remote", "add", "origin", "https://github.com/example/repo.git");
+  const start = git(f.repo, "rev-parse", "HEAD");
+  writeFileSync(join(f.repo, "app.txt"), "target");
+  git(f.repo, "commit", "-am", "target");
+  const target = git(f.repo, "rev-parse", "HEAD");
+  git(f.repo, "reset", "--hard", start);
+  const delivery = new PreflightDelivery(new Git(f.repo), f.store.dir);
+  let tip = target;
+  Object.defineProperty(delivery, "gh", {
+    value: async (args: string[]) => {
+      if (args[0] === "repo") {
+        return JSON.stringify({
+          nameWithOwner: "example/repo",
+          defaultBranchRef: { name: "main" },
+          isArchived: false,
+          viewerPermission: "WRITE",
+        });
+      }
+      if (args[1]?.startsWith("repos/example/repo/branches/")) {
+        return JSON.stringify({ commit: { sha: tip } });
+      }
+      return args[0] === "api" ? "[]" : "";
+    },
+  });
+  assert.equal((await delivery.preflight("release/v1")).base, "release/v1");
+  assert.equal((await delivery.preflight()).baseRevision, target);
+  writeFileSync(join(f.repo, "app.txt"), "diverged");
+  git(f.repo, "commit", "-am", "diverged");
+  await assert.rejects(delivery.preflight(), /not an ancestor/);
+  await assert.rejects(delivery.preflight("release/v1"), /not an ancestor/);
+  tip = start;
+  await assert.rejects(delivery.preflight("release/v1"), /not an ancestor/);
+});
+
+test("GitHub delivery refuses a moved base before publication", async (t) => {
+  const f = fixture(t);
+  git(f.repo, "remote", "add", "origin", "https://github.com/example/repo.git");
+  await f.factory.request("change app", "local");
+  const s = f.factory.state;
+  s.target = {
+    repo: "example/repo",
+    base: "main",
+    remote: "https://github.com/example/repo.git",
+    baseRevision: s.baseRevision,
+  };
+  const delivery = new PreflightDelivery(new Git(f.repo), f.store.dir);
+  Object.defineProperty(delivery, "gh", {
+    value: async () => JSON.stringify({ commit: { sha: "1".repeat(40) } }),
+  });
+  let published = false;
+  await assert.rejects(
+    delivery.deliver(s, "", () => {
+      published = true;
+    }),
+    /Remote base moved/,
+  );
+  assert.equal(published, false);
+});
+
 test("GitHub reconciliation checks the recorded remote base, including legacy state", async (t) => {
   const f = fixture(t);
   git(f.repo, "remote", "add", "origin", "https://github.com/example/repo.git");
   await f.factory.request("change app", "local");
   const s = f.factory.state;
   const delivery = new PreflightDelivery(new Git(f.repo), f.store.dir);
-  const remoteBase = "1".repeat(40);
+  const remoteBase = s.baseRevision;
   s.target = {
     repo: "example/repo",
     base: "main",
@@ -887,6 +1009,7 @@ test("GitHub reconciliation checks the recorded remote base, including legacy st
     /base accepted/,
   );
   delete s.target.baseRevision;
+  actual = "2".repeat(40);
   await assert.rejects(
     delivery.reconcile(s, () => {}, false),
     /Remote base moved/,
@@ -1341,7 +1464,7 @@ const fs=require('node:fs'),cp=require('node:child_process'),a=process.argv.slic
   writeFileSync(
     join(bin, "gh"),
     `#!${process.execPath}
-const fs=require('node:fs'),a=process.argv.slice(2); if(a[0]==='pr'&&a[1]==='create') fs.appendFileSync(${JSON.stringify(log)},'create\\n'); if(a[0]==='api'&&a[1].includes('/rules/')) console.log('[]'); else if(a[0]==='pr'&&a[1]==='list') console.log('[]'); else process.exit(1);
+const fs=require('node:fs'),a=process.argv.slice(2); if(a[0]==='pr'&&a[1]==='create') fs.appendFileSync(${JSON.stringify(log)},'create\\n'); if(a[0]==='api'&&a[1].includes('/rules/')) console.log('[]'); else if(a[0]==='api'&&a[1].includes('/branches/')) console.log(JSON.stringify({commit:{sha:${JSON.stringify(git(f.repo, "rev-parse", "HEAD"))}}})); else if(a[0]==='pr'&&a[1]==='list') console.log('[]'); else process.exit(1);
 `,
   );
   chmodSync(join(bin, "git"), 0o755);
@@ -3268,7 +3391,7 @@ test("delivery-only rejects dirty workspace, missing evidence, and uncertain chi
   await assert.rejects(f.factory.deliver());
 });
 
-test("GitHub delivery publishes an unpublished local branch onto the default base", async (t) => {
+test("GitHub delivery rejects unpublished commits outside the default base", async (t) => {
   const { chmodSync } = await import("node:fs");
   const f = fixture(t);
   const bare = join(f.root, "remote.git");
@@ -3317,21 +3440,9 @@ else if(a[0]==='pr'&&a[1]==='view') console.log(fs.readFileSync(file,'utf8')); e
   });
   process.env.PATH = bin + ":" + oldPath;
   f.factory.delivery = new PreflightDelivery(f.factory.git, f.store.dir);
-  await f.factory.request("change app", "github");
-  const s = f.factory.state;
-  assert.equal(s.phase, "completed", s.error);
-  assert.equal(s.baseRevision, localHead);
-  assert.equal(s.target?.base, "main");
-  assert.equal(s.target?.baseRevision, remoteBase);
+  await assert.rejects(f.factory.request("change app", "github"), /not an ancestor/);
   assert.equal(git(f.repo, "rev-parse", "HEAD"), localHead);
-  assert.equal(git(present(s.worktree), "rev-list", "--count", `${localHead}..HEAD`), "1");
-  assert.equal(git(f.root, "--git-dir", bare, "rev-parse", `refs/heads/${s.branch}`), s.revision);
-  assert.equal(
-    git(f.root, "--git-dir", bare, "rev-list", "--count", `${remoteBase}..${s.branch}`),
-    "2",
-  );
-  assert.equal(s.pr?.url, "https://github.com/example/repo/pull/1");
-  assert.equal(JSON.parse(readFileSync(prFile, "utf8")).baseRefName, "main");
+  assert.equal(existsSync(prFile), false);
 });
 
 test("red draft after five repairs retries exact delivery without duplicate", async (t) => {
